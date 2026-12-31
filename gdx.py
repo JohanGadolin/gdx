@@ -189,7 +189,7 @@ def auto_cache_mib(meta, leader, ctx, kv, tuned, quiet=False):
     # Windows alone holds ~300-500 MiB; more means other programs take VRAM the expert cache could use
     if g and not quiet and used > 768 and mib < meta["experts_mib"]:
         log(f"TIP: other programs use {used} MiB of VRAM. Every 100 MiB you free goes to the expert cache"
-            " (about +1.5 tok/s per 100 MiB on an RTX 3050 8 GB).")
+            " (about +1 tok/s per 100 MiB on an RTX 3050 8 GB), and programs that draw on the GPU also take GPU time.")
         log("     Close browsers, game launchers (Steam, Epic), chat apps and other AI tools, then start again.")
     if not quiet:
         log(f"{free} MiB VRAM free, reserve {reserve} MiB -> expert cache {mib} MiB"

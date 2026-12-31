@@ -124,8 +124,9 @@ The portable package loses no speed: decode time is spent on the GPU and on PCIe
 
 Full install from GitHub and Hugging Face in a clean folder (2026-12-31 afternoon, `.\gdx install`, then `.\gdx bench`):
 84.27 tok/s (code / prose / list 79.77 / 83.82 / 89.23, accept 0.706). Desktop apps held 1252 MiB of VRAM at that time
-(550 MiB in the night run), so the automatic cache was 4863 MiB instead of 5556. On this card each 100 MiB of cache is worth
-about 1.6 tok/s. Close browsers and launchers before you run GDX; `gdx serve` prints a tip when other programs hold more than 768 MiB.
+(550 MiB in the night run), so the automatic cache was 4863 MiB instead of 5556. The cache sweep in Section 3.4 gives about
+0.9 tok/s per 100 MiB, so the smaller cache explains about 6 of the 11 tok/s. The rest is most likely GPU time used by the
+same desktop apps (a later A/B saw runs fall to 39-65 tok/s while another program used the GPU). Close browsers and launchers before you run GDX; `gdx serve` prints a tip when other programs hold more than 768 MiB.
 
 Long run: 900 answers (931k generated tokens) made with the live setup (6 experts, v2 Leader) averaged 92.5 tok/s.
 
@@ -177,7 +178,7 @@ If the cache is too large, the Windows driver moves memory to system RAM and the
 |---|---:|---:|---:|---:|---:|
 | tok/s | 83.7 | 85.6 | 88.1 | 90.5 | 59.8 (spill, sweep stopped) |
 
-Each +200 MiB of cache gave about +1 tok/s.
+Each +256 MiB of cache gave about +2 to +2.5 tok/s (about 0.9 tok/s per 100 MiB).
 
 The KV cache takes its VRAM from the expert cache:
 
