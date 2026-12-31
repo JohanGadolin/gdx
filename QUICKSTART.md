@@ -30,10 +30,11 @@ AMD and Intel GPUs are not supported. Apple Macs are not supported.
 ```sh
 git clone https://github.com/nathanpi8/gdx
 cd gdx
-gdx install
+.\gdx install     # Linux: ./gdx install
 ```
 
-Then `gdx chat`. The chat opens in your browser.
+Then `.\gdx chat` (Linux: `./gdx chat`). The chat opens in your browser.
+In the rest of this guide, `gdx` means `.\gdx` on Windows and `./gdx` on Linux.
 
 `gdx install` installs two small Python packages (gguf, numpy) if they are missing. It then gets the server: on Windows a
 prebuilt download (no compiler needed), on Linux a build from source. Next it downloads the model and the Leader, and
@@ -203,7 +204,7 @@ Any switch gdx.py does not know is passed on to llama-server (for example `--hos
 ## Troubleshooting
 
 **"gdx is not recognized" in PowerShell.** PowerShell does not run programs from the current folder by name.
-Type `.\gdx install` (or use `python gdx.py install`). In the normal Command Prompt (cmd), `gdx install` works.
+Type `.\gdx install` (or `python gdx.py install`). `.\gdx` works in PowerShell and in the Command Prompt (cmd).
 
 **The check says the driver is too old.** The prebuilt Windows server uses CUDA 13, which needs NVIDIA driver 580
 or newer. Update the driver (NVIDIA App or nvidia.com), restart, and run `gdx check` again.

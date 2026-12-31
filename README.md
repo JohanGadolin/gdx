@@ -40,9 +40,11 @@ AMD and Apple GPUs are not supported. The patch has CUDA kernels only.
 ```sh
 git clone https://github.com/nathanpi8/gdx
 cd gdx
-gdx install      # Linux / macOS: ./gdx install    PowerShell: .\gdx install
-gdx chat         # opens the chat in your browser, with a live tok/s counter
+.\gdx install    # Windows (PowerShell or cmd). Linux: ./gdx install
+.\gdx chat       # opens the chat in your browser, with a live tok/s counter
 ```
+
+In the rest of the docs, `gdx` means `.\gdx` on Windows and `./gdx` on Linux. After `pip install -e .`, plain `gdx` works from any folder.
 
 That is all. `gdx install` does three things:
 1. Gets the model server. On Windows it downloads a prebuilt one, so you need no compiler. On Linux it builds from source (10-20 min).

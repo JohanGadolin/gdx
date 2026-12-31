@@ -1,6 +1,6 @@
 """GDX (Goldilox): run Qwen3-30B-A3B on a small NVIDIA GPU with an expert cache and a draft head (the Leader).
 
-Commands (./gdx on Linux, gdx.cmd on Windows, or `pip install -e .` for `gdx` on PATH; `python gdx.py` also works):
+Commands (.\\gdx on Windows, ./gdx on Linux, or `pip install -e .` for `gdx` on PATH; `python gdx.py` also works):
   gdx install                everything in one go: setup + download + check (start here)
   gdx setup                  Windows without CUDA Toolkit: download the prebuilt server; else get llama.cpp,
                              apply the patch and build it (--prebuilt / --source to choose)
@@ -27,6 +27,8 @@ from pathlib import Path
 
 G = Path(__file__).resolve().parent
 EXE = ".exe" if os.name == "nt" else ""
+# how the user types the command in the repo folder (PowerShell does not run .\gdx without the .\)
+GDX_CMD = ".\\gdx" if os.name == "nt" else "./gdx"
 LLAMA = G / "llama.cpp"  # patched checkout made by tools/setup_llama.sh / .bat
 # prebuilt Windows package (llama-server with the GDX patch, CUDA 13 runtime, portable CPU code)
 PREBUILT_URL = os.environ.get("GDX_PREBUILT_URL",
@@ -71,7 +73,7 @@ MIN_CACHE_MIB = 1024
 
 
 def log(msg):
-    print(f"GDX: {msg}", flush=True)
+    print("GDX: " + msg.replace("gdx ", GDX_CMD + " "), flush=True)
 
 
 # ---------- machine ----------
@@ -273,12 +275,12 @@ def check(a, model, leader):
     disk = shutil.disk_usage(G / "models" if (G / "models").exists() else G).free >> 20
     print(f"Disk      : {disk} MiB free in models/")
     print(f"OS        : {platform.system()} {platform.release()}, Python {platform.python_version()}")
-    print(f"Server    : {SERVER} {'OK' if SERVER.exists() else 'MISSING: run gdx setup'}")
+    print(f"Server    : {SERVER} {'OK' if SERVER.exists() else 'MISSING: run ' + GDX_CMD + ' setup'}")
     ok &= SERVER.exists()
-    print(f"Trailer   : {model} {'OK' if model.exists() else 'MISSING: run gdx download'}")
+    print(f"Trailer   : {model} {'OK' if model.exists() else 'MISSING: run ' + GDX_CMD + ' download'}")
     ok &= model.exists()
     if leader:
-        print(f"Leader    : {leader} {'OK' if leader.exists() else 'MISSING: run gdx download (or use --leader none)'}")
+        print(f"Leader    : {leader} {'OK' if leader.exists() else 'MISSING: run ' + GDX_CMD + ' download (or use --leader none)'}")
         ok &= leader.exists()
     if model.exists():
         meta = model_meta(model)
@@ -291,7 +293,7 @@ def check(a, model, leader):
         if g:
             tuned = load_tuned()
             print(f"Cache     : {auto_cache_mib(meta, leader, a.ctx, a.kv, tuned, quiet=True)} MiB at the current free VRAM"
-                  + (f" (tuned: reserve {tuned['reserve_mib']} MiB, draft {tuned['draft']}, {tuned['tok_s']} tok/s)" if tuned else " (not tuned: run gdx tune)"))
+                  + (f" (tuned: reserve {tuned['reserve_mib']} MiB, draft {tuned['draft']}, {tuned['tok_s']} tok/s)" if tuned else f" (not tuned: run {GDX_CMD} tune)"))
     print("Result    : " + ("OK, this machine can run GDX" if ok else "NOT READY, see above"))
     return ok
 
@@ -390,11 +392,11 @@ def main(argv=None):
         return
 
     if not model.exists():
-        sys.exit(f"GDX: Trailer not found: {model}\n  run: gdx download   (or gdx check)")
+        sys.exit(f"GDX: Trailer not found: {model}\n  run: {GDX_CMD} download   (or {GDX_CMD} check)")
     if leader and not leader.exists():
         sys.exit(f"GDX: Leader file not found: {leader}")
     if not SERVER.exists() and not a.dry_run:
-        sys.exit(f"GDX: llama-server not found: {SERVER}\n  build it first: gdx setup")
+        sys.exit(f"GDX: llama-server not found: {SERVER}\n  build it first: {GDX_CMD} setup")
     if not a.no_pin and not pin_ok(model):
         log("RAM is tight for pinned experts: using --no-pin (slower)")
         a.no_pin = True
@@ -553,16 +555,18 @@ def install(argv):
         import numpy, gguf  # noqa: F401  (read model metadata; without them GDX uses built-in Qwen3 values)
     except ImportError:
         log("installing the small Python packages GDX uses (gguf, numpy)")
-        run([sys.executable, "-m", "pip", "install", "-q", "-r", str(G / "requirements.txt")])
+        req = [sys.executable, "-m", "pip", "install", "-q", "-r", str(G / "requirements.txt")]
+        if run(req) != 0 and run(req + ["--user"]) != 0:
+            log("could not install gguf/numpy: not needed, GDX goes on with built-in Qwen3-30B-A3B values")
     log("step 1/3: model server")
     if SERVER.exists():
         log(f"already there: {SERVER}")
     elif setup(argv) != 0:
-        sys.exit("GDX: server setup failed (see above). Try: gdx setup --prebuilt")
+        sys.exit(f"GDX: server setup failed (see above). Try: {GDX_CMD} setup --prebuilt")
     globals()["SERVER"] = find_server()
     log("step 2/3: model (13.8 GB) and Leader (100 MB); a stopped download resumes when you run this again")
     if run([sys.executable, str(G / "tools" / "get_models.py")]) != 0:
-        sys.exit("GDX: download failed (see above). Run gdx install again to resume.")
+        sys.exit(f"GDX: download failed (see above). Run {GDX_CMD} install again to resume.")
     log("step 3/3: system check")
     try:
         main(["--check"])
@@ -582,6 +586,11 @@ def cli(argv=None):
         sys.exit("GDX: run gdx from the repo folder, or install it with `pip install -e .` (not a plain pip install)")
     if argv and argv[0] in ("-h", "--help"):
         argv[0] = "help"
+    if argv and not argv[0].startswith("-") and argv[0] not in COMMANDS:
+        import difflib
+        near = difflib.get_close_matches(argv[0], COMMANDS, n=1)
+        sys.exit(f"GDX: unknown command '{argv[0]}'" + (f" - did you mean: {GDX_CMD} {near[0]}" if near else "")
+                 + f"\n  commands: {', '.join(COMMANDS)}   (details: {GDX_CMD} help)")
     cmd = argv.pop(0) if argv and argv[0] in COMMANDS else "serve"
     if cmd == "help":
         print(__doc__)

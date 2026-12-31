@@ -17,6 +17,8 @@ Python 3 standard library only.
 """
 import argparse, hashlib, os, shutil, sys, time
 import urllib.error, urllib.parse, urllib.request
+
+GDX_CMD = ".\\gdx" if os.name == "nt" else "./gdx"  # how the user types the command in the repo folder
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -243,7 +245,7 @@ def main():
             print("    python tools/get_models.py --only leader --leader-url <URL>")
             print("  or set GOLDI_LEADER_URL. You can also copy the file by hand into")
             print(f"    {mdir / LEADER['name']}")
-            print("  Without it, run gdx serve --leader none (slower).")
+            print(f"  Without it, run {GDX_CMD} serve --leader none (slower).")
             print()
 
     if not jobs:
@@ -328,7 +330,7 @@ def main():
 
     print()
     print("All files ready." if ok else "Some files are missing; see the messages above.")
-    print("Next: gdx check")
+    print(f"Next: {GDX_CMD} check")
     return 0 if ok else 1
 
 
