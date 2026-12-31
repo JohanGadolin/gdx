@@ -41,9 +41,16 @@ git -C "%DIR%" -c advice.detachedHead=false checkout -q FETCH_HEAD || exit /b 1
 rem 2. apply the patch (once)
 git -C "%DIR%" apply --reverse --check "%PATCH%" >nul 2>nul
 if not errorlevel 1 goto patched
-git -C "%DIR%" apply --check "%PATCH%" || goto bad_tree
+git -C "%DIR%" apply --check "%PATCH%" >nul 2>nul
+if errorlevel 1 goto try_delta
 git -C "%DIR%" apply "%PATCH%" || exit /b 1
 echo Patch applied: %PATCH%
+goto build
+:try_delta
+rem a tree with the GDX patch from before learned eviction: add only the learned-eviction part
+git -C "%DIR%" apply --check "%ROOT%\patches\learned-eviction.patch" || goto bad_tree
+git -C "%DIR%" apply "%ROOT%\patches\learned-eviction.patch" || exit /b 1
+echo Patch updated (learned eviction added)
 goto build
 :patched
 echo Patch already applied

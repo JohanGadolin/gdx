@@ -22,7 +22,7 @@ Serve flags (all are start-up switches; unknown flags go to llama-server), for e
 Defaults: Q3 Trailer, 6 experts per token, the v2 Leader with 1 draft per step, expert cache = free VRAM - reserve
 (reserve from gdx_tuned.json when `gdx tune` has run on this GPU). Best measured: 95 tok/s on an RTX 3050 8 GB.
 """
-import argparse, datetime, json, os, platform, shutil, subprocess, sys
+import argparse, datetime, hashlib, json, os, platform, shutil, subprocess, sys
 from pathlib import Path
 
 G = Path(__file__).resolve().parent
@@ -62,6 +62,13 @@ LEADERS = {
     "v2-q5": G / "models" / "GDX-Leader-Qwen3-30B-A3B-Q5_K_M.gguf",
 }
 DEFAULT_LEADER = "v2-q5"
+# learned eviction (--evict, off by default, needs the Leader): a small MLP that predicts which cached experts are used in the
+# next steps; the cache evicts those last. A separate file in the Leader repo (tools/get_models.py), so the Leader file
+# and its hash do not change. The file is checked against this sha256 at start-up.
+EVICTOR = G / "models" / "GDX-Evictor-Qwen3-30B-A3B-N8-Q8_0.gpn"
+EVICTOR_SHA256 = "28c7d5efc9d471bf1a50c613fd7b13d1b6e320aa67c1c72acc9d4759882b37fd"
+EVICTOR_LOW = 0.02  # keep the experts with predicted use >= 2%
+EVICTOR_MIB = 32    # its weights (18.1 MiB measured) and small feature buffers; the compute buffer does not grow
 
 # VRAM that is not expert cache, measured on an RTX 3050 8 GB (Windows) at -c 4096, f16 KV:
 # non-expert weights + KV + compute buffers + CUDA context. Above it the WDDM driver spills to system RAM and speed halves.
@@ -175,10 +182,29 @@ def load_tuned():
     return t
 
 
-def auto_cache_mib(meta, leader, ctx, kv, tuned, quiet=False):
+def evictor_ok(quiet=False):
+    """True when the evictor file is there and has the expected sha256; else says why learned eviction stays off."""
+    why = None
+    if not EVICTOR.exists():
+        why = f"evictor file not found ({EVICTOR}); get it with gdx download"
+    else:
+        h = hashlib.sha256()
+        with open(EVICTOR, "rb") as f:
+            for buf in iter(lambda: f.read(1 << 20), b""):
+                h.update(buf)
+        if h.hexdigest() != EVICTOR_SHA256:
+            why = f"evictor file {EVICTOR.name} has the wrong sha256 (delete it and run gdx download)"
+    if why and not quiet:
+        log(why + ": learned eviction off, the cache uses its default eviction (ClassLRU)")
+    return why is None
+
+
+def auto_cache_mib(meta, leader, ctx, kv, tuned, quiet=False, evict=False):
     reserve = tuned["reserve_mib"] if tuned else RESERVE_LEADER_MIB
     if not leader:
         reserve -= LEADER_MIB
+    if evict:
+        reserve += EVICTOR_MIB
     reserve += kv_mib(meta, ctx, kv) - kv_mib(meta, BASE_CTX, "f16")
     if leader:
         reserve += (LEADER_KV_PER_TOKEN * (ctx - BASE_CTX)) >> 20
@@ -285,6 +311,7 @@ def check(a, model, leader):
     if leader:
         print(f"Leader    : {leader} {'OK' if leader.exists() else 'MISSING: run ' + GDX_CMD + ' download (or use --leader none)'}")
         ok &= leader.exists()
+        print(f"Evictor   : {EVICTOR} {'OK' if evictor_ok(quiet=True) else 'not there (optional, for --evict): ' + GDX_CMD + ' download'}")
     if model.exists():
         meta = model_meta(model)
         size = model.stat().st_size >> 20
@@ -374,6 +401,9 @@ def main(argv=None):
     ap.add_argument("--tune", action="store_true", help="benchmark cache sizes and draft counts on this machine, save gdx_tuned.json")
     ap.add_argument("--bench", metavar="LABEL", help="run bench/serve_bench.py with this label instead of serving")
     ap.add_argument("--think", action="store_true", help="bench in thinking mode")
+    ap.add_argument("--evict", action="store_true",
+                    help=f"learned eviction: the evictor ({EVICTOR.name}) picks which cached experts to keep (needs the Leader; +3-5%% tok/s)")
+    ap.add_argument("--evict-low", type=float, default=EVICTOR_LOW, help=argparse.SUPPRESS)
     ap.add_argument("--dry-run", action="store_true")
     a, extra = ap.parse_known_args(argv)
     # run the speculative work on the main thread without the queue hand-off (one user: no task waits for it)
@@ -400,6 +430,16 @@ def main(argv=None):
         sys.exit(f"GDX: Leader file not found: {leader}")
     if not SERVER.exists() and not a.dry_run:
         sys.exit(f"GDX: llama-server not found: {SERVER}\n  build it first: {GDX_CMD} setup")
+    if a.evict:
+        # the evictor runs in verify passes (token + draft): no Leader, no verify passes
+        if not leader:
+            log("--evict needs the Leader: learned eviction off")
+            a.evict = False
+        elif not evictor_ok():
+            a.evict = False
+        else:
+            os.environ["GOLDI_EVICT"] = str(EVICTOR)
+            os.environ["GOLDI_EVICT_LOW"] = str(a.evict_low)
     if not a.no_pin and not pin_ok(model):
         log("RAM is tight for pinned experts: using --no-pin (slower)")
         a.no_pin = True
@@ -409,14 +449,14 @@ def main(argv=None):
     if a.draft is None:
         a.draft = tuned["draft"] if tuned else 1
     if a.cache_mib is None:
-        a.cache_mib = auto_cache_mib(meta, leader, a.ctx, a.kv, tuned)
+        a.cache_mib = auto_cache_mib(meta, leader, a.ctx, a.kv, tuned, evict=a.evict)
     if a.kv == "q8":
         log("KV cache q8_0: greedy output differs slightly from the f16 KV setup")
     gen = server_args(a, model, leader, a.cache_mib, a.draft) + extra  # unknown flags go straight to llama-server
 
     banner(model, meta, a)
     log(f"quant {a.quant}, experts {a.experts}, leader {a.leader}" + (f" x{a.draft}" if leader else "")
-        + f", ctx {a.ctx}, kv {a.kv}")
+        + f", ctx {a.ctx}, kv {a.kv}" + (", learned eviction" if a.evict else ""))
     if a.bench:
         print(" ".join(["serve_bench.py", a.bench, "--"] + gen))
         if a.dry_run:
