@@ -185,9 +185,12 @@ def auto_cache_mib(meta, leader, ctx, kv, tuned, quiet=False):
     free = free_vram_mib()
     mib = max(MIN_CACHE_MIB, min(meta["experts_mib"], free - reserve))
     g = gpu_info()
-    if g and not quiet and g["total"] - free > 1536:
-        log(f"WARNING: other programs use {(g['total'] - free) / 1024:.1f} GB of VRAM, so the expert cache is small and GDX is slower."
-            " Close games, browsers with GPU video, or other AI tools, then start again.")
+    used = g["total"] - free if g else 0
+    # Windows alone holds ~300-500 MiB; more means other programs take VRAM the expert cache could use
+    if g and not quiet and used > 768 and mib < meta["experts_mib"]:
+        log(f"TIP: other programs use {used} MiB of VRAM. Every 100 MiB you free goes to the expert cache"
+            " (about +1.5 tok/s per 100 MiB on an RTX 3050 8 GB).")
+        log("     Close browsers, game launchers (Steam, Epic), chat apps and other AI tools, then start again.")
     if not quiet:
         log(f"{free} MiB VRAM free, reserve {reserve} MiB -> expert cache {mib} MiB"
             + (" (all experts fit)" if mib >= meta["experts_mib"] else ""))

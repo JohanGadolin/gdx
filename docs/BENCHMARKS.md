@@ -122,6 +122,11 @@ The prebuilt package was installed in a clean folder with `gdx setup --prebuilt`
 
 The portable package loses no speed: decode time is spent on the GPU and on PCIe copies, not on CPU code.
 
+Full install from GitHub and Hugging Face in a clean folder (2026-12-31 afternoon, `.\gdx install`, then `.\gdx bench`):
+84.27 tok/s (code / prose / list 79.77 / 83.82 / 89.23, accept 0.706). Desktop apps held 1252 MiB of VRAM at that time
+(550 MiB in the night run), so the automatic cache was 4863 MiB instead of 5556. On this card each 100 MiB of cache is worth
+about 1.6 tok/s. Close browsers and launchers before you run GDX; `gdx serve` prints a tip when other programs hold more than 768 MiB.
+
 Long run: 900 answers (931k generated tokens) made with the live setup (6 experts, v2 Leader) averaged 92.5 tok/s.
 
 Draft accept rate = accepted draft tokens / drafted tokens. It is higher on the evals (0.83) than on the
