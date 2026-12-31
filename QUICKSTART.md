@@ -203,42 +203,9 @@ Any switch gdx.py does not know is passed on to llama-server (for example `--hos
 
 ## Troubleshooting
 
-**"gdx is not recognized" in PowerShell.** PowerShell does not run programs from the current folder by name.
-Type `.\gdx install` (or `python gdx.py install`). `.\gdx` works in PowerShell and in the Command Prompt (cmd).
-
-**The check says the driver is too old.** The prebuilt Windows server uses CUDA 13, which needs NVIDIA driver 580
-or newer. Update the driver (NVIDIA App or nvidia.com), restart, and run `gdx check` again.
-
-**The banner says other programs use VRAM.** GDX puts hot experts in the free VRAM. Games, browsers playing
-video, and other AI tools take VRAM away and make GDX slower. Close them and start again.
-
-
-**Speed suddenly halves, or "out of memory".**
-The expert cache is too big for your free VRAM. On Windows the driver then quietly moves memory to
-system RAM and everything gets about 2x slower. On Linux you get an out-of-memory error instead.
-Fixes: close GPU-heavy programs (games, browsers with many tabs, video apps), run `gdx tune` again,
-or set a smaller cache by hand, for example `--cache-mib 4500`. A longer `--ctx` also needs more VRAM;
-`--kv q8` gives some of it back.
-
-**"model not found" / "Leader file not found".**
-Run `gdx download` again. Files must be in `models/` with their original names.
-Without the Leader, use `--leader none`.
-
-**Server binary missing.**
-The build did not finish. Run `gdx setup` again and read the first error.
-
-**Build fails with a CUDA architecture error** ("unsupported gpu architecture", "nvcc fatal").
-The architecture number does not match your CUDA toolkit or GPU. Set it to your card's number
-(75 = RTX 20xx / GTX 16xx, 86 = RTX 30xx, 89 = RTX 40xx, 120 = RTX 50xx; RTX 50xx needs CUDA 12.8 or newer).
-Windows: `set CUDA_ARCH=86`, delete `llama.cpp\build`, and run `tools\build_llama.bat` again. Linux: `CMAKE_CUDA_ARCHITECTURES=86 bash tools/build_llama.sh --clean`.
-
-**Build fails: "nvcc not found" or "No CUDA toolset found".**
-Install the CUDA toolkit (not just the driver). On Windows, install it after Visual Studio so it adds
-its Visual Studio integration. On Linux, put `/usr/local/cuda/bin` on your PATH.
-
-**Slow start, or slow with little RAM.**
-If `gdx check` warns that RAM is tight, gdx.py uses `--no-pin`. That works but is slower.
-Close other programs to free RAM, or add more RAM.
+See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): speed problems, out of VRAM, other programs that hold VRAM,
+slow first start, driver, download and build errors, and known issues.
+Requirements and the Linux status are in [docs/INSTALL.md](docs/INSTALL.md).
 
 ## Good to know
 
