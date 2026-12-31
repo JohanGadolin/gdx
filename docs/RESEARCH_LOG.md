@@ -233,3 +233,35 @@ First --tune on this PC (7179 MiB free): cache 4579/4835/5091/5347 at draft 2 ->
 | draft 2 | 90.49 / 89.22 / 88.87 | 93-95 / 90-92 / 84-85 | 0.552 |
 
 Draft 1 +4% on average (list +15%, code -4%). Step time: draft 1 ~18.4 ms for 1.71 tokens; draft 2 ~23.6 ms for 2.10 tokens: the third token in the verify batch costs ~5 ms (kernel path? to profile). Greedy hash at draft 1 (verify batch 2): 5c3491382edc64a958a01b429f775ccc (1596 chars); hash-map prompt 88.8-89.7 tok/s (draft 2: 89-93).
+
+## 2026-12-31 (afternoon): two ideas from recent papers, both negative
+
+**Per-layer cache budget** (arXiv 2612.47734: give cache first to layers with the most distinct experts).
+The GDX cache is not split per layer. Layers with the same tensor type share one pool (UD-Q3_K_XL: 35 q3_K layers, 1759 slots;
+13 q4_K layers, 653 slots, at 4800 MiB). Eviction is ClassLRU (use count with a 128-token half-life, 8 frequency classes,
+victim = max age / 2^class), run on the GPU in the CUDA graph. Busy layers already hold more slots (34 to 71 per layer).
+Trace replay (`LLAMA_MOE_CACHE_TRACE`, Python copy of the cache logic), hit rate at 4800 MiB, bench trace / other prompts:
+
+| Variant | Bench | Other prompts |
+|---|---:|---:|
+| Today (global ClassLRU) | 92.27 | 90.34 |
+| Per-layer quota, equal | 91.98 | 89.90 |
+| Per-layer quota by distinct experts | 92.08 | 90.00 |
+| Per-layer quota by working set (best) | 92.41 | 90.41 |
+| Smallest-union-first (paper) | 68.05 | 67.66 |
+| Pure LRU | 92.71 | 90.78 |
+| Belady (knows the future, upper bound) | 96.95 | 95.97 |
+
++100 MiB of cache = about +0.31 to +0.37 hit-rate points. The room left (about 5 points to Belady) is in predicting future use,
+not in the split between layers. Pure LRU as a switch (`GOLDI_CACHE_LRU=1`, about 20 lines, not in the patch): +1.3% on unseen
+prompts (4 of 4 pairs, 78.63 -> 79.63 tok/s at 4700 MiB), -1.5% token-weighted on the speed bench. Output MD5 identical. Not shipped.
+
+**Cache-only drafter** (arXiv 2611.28550: draft with the experts already in VRAM, no draft model). Dropped after an estimate:
+- The Leader uses about 110-180 MiB of VRAM (weights 89.5 MiB, KV 8 MiB). gdx.py reserves 300 MiB for it.
+- All top-6 experts are cached in a layer 67-72% of the time, but in all 48 layers for only 2.5-3.9% of tokens (19-24 of 288 picks miss).
+- No Leader: 74.38 / 75.50 / 75.53 tok/s at 4700 / 4810 / 5000 MiB. Leader at 4700 MiB: 86.76. The Leader is worth +12.4 tok/s; its VRAM as cache is worth about +1.1.
+- A one-token Trailer pass is 13.2 ms; without any PCIe copy time it is still at least 9.4 ms. Verify of 2 tokens is about 18.5 ms.
+  One cache-only draft per step: at least 27.9 ms for at most 2 tokens = 72 tok/s or less even at 100% accept, below the Leader and below no drafting.
+On this card the fixed GPU work per pass (~10 ms) dominates; misses are a small part, so skipping them saves little.
+
+Correction: the cache is worth about 0.9 tok/s per 100 MiB (tune sweep 4579 -> 5347 MiB: 83.7 -> 90.5), not 1.6 as first written.
