@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Get llama.cpp at the pinned commit (patches/UPSTREAM) into ./llama.cpp, apply the GDX patch, then build.
+#
+#   bash tools/setup_llama.sh              # fetch + patch + build (tools/build_llama.sh)
+#   bash tools/setup_llama.sh --no-build   # fetch + patch only
+#   JOBS=4 bash tools/setup_llama.sh       # env and extra arguments go to tools/build_llama.sh
+#
+# Safe to run again: it skips the fetch when ./llama.cpp is at the pinned commit and skips the patch
+# when it is already applied. Env GOLDI_LLAMA_REPO overrides the repo URL (e.g. a local mirror).
+# Needs: git (and what tools/build_llama.sh needs).
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+DIR="$ROOT/llama.cpp"
+PATCH="$ROOT/patches/llama.cpp-gdx.patch"
+REPO="$(awk '$1 == "repo" { print $2 }' "$ROOT/patches/UPSTREAM")"
+COMMIT="$(awk '$1 == "commit" { print $2 }' "$ROOT/patches/UPSTREAM")"
+REPO="${GOLDI_LLAMA_REPO:-$REPO}"
+
+BUILD=1
+if [ "${1:-}" = "--no-build" ]; then
+    BUILD=0
+    shift
+fi
+
+if ! command -v git >/dev/null 2>&1; then
+    echo "error: git not found" >&2
+    exit 1
+fi
+
+# 1. shallow fetch of the single pinned commit
+if [ ! -d "$DIR/.git" ]; then
+    git init -q "$DIR"
+    git -C "$DIR" config core.autocrlf false  # keep LF: the patch has LF line endings
+    git -C "$DIR" config core.longpaths true  # Windows (Git Bash): some llama.cpp UI paths are > 260 chars
+    git -C "$DIR" remote add origin "$REPO"
+fi
+if [ "$(git -C "$DIR" rev-parse HEAD 2>/dev/null || true)" != "$COMMIT" ]; then
+    echo "Fetching llama.cpp $COMMIT from $REPO"
+    git -C "$DIR" fetch --depth 1 origin "$COMMIT"
+    git -C "$DIR" -c advice.detachedHead=false checkout -q FETCH_HEAD
+fi
+
+# 2. apply the patch (once)
+if git -C "$DIR" apply --reverse --check "$PATCH" >/dev/null 2>&1; then
+    echo "Patch already applied"
+elif git -C "$DIR" apply --check "$PATCH"; then
+    git -C "$DIR" apply "$PATCH"
+    echo "Patch applied: $PATCH"
+else
+    echo "error: the patch does not apply to $DIR (local changes?)." >&2
+    echo "       Delete the llama.cpp folder and run this script again." >&2
+    exit 1
+fi
+
+# 3. build
+if [ "$BUILD" = 1 ]; then
+    bash "$HERE/build_llama.sh" "$@"
+fi

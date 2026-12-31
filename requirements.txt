@@ -1,0 +1,4 @@
+# gdx.py runtime. Optional: without them gdx.py uses built-in Qwen3-30B-A3B sizes for the cache math.
+# chat/, bench/serve_bench.py, bench/multiuser.py and tools/get_models.py use the standard library only.
+gguf
+numpy

@@ -1,0 +1,628 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GDX chat</title>
+<style>
+:root {
+  --bg: #f7f7f5; --panel: #ffffff; --text: #1d1d1f; --muted: #6b6b70; --border: #e2e2de;
+  --accent: #b7791f; --accent-soft: #fdf3e1; --user: #eef3fb; --code: #f2f2ef; --ok: #2f7d4a; --bad: #b3261e;
+  --warn: #8a5a00; --warn-bg: #fff6e0;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #18181a; --panel: #222225; --text: #e8e8ea; --muted: #9a9aa2; --border: #34343a;
+    --accent: #e0a84a; --accent-soft: #3a3020; --user: #23304a; --code: #2b2b30; --ok: #6cc28a; --bad: #f08a80;
+    --warn: #f0c060; --warn-bg: #3a3020;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text);
+       display: flex; flex-direction: column; }
+button, input, textarea, select { font: inherit; color: inherit; }
+button { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 5px 12px; cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: .5; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+input[type=number], input[type=text], textarea, select { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; }
+textarea { resize: vertical; width: 100%; }
+header { display: flex; align-items: center; gap: 16px; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--panel); }
+header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+header h1 span { color: var(--accent); }
+.tabs { display: flex; gap: 4px; }
+.tabs button { border: none; background: none; padding: 6px 12px; border-radius: 6px; }
+.tabs button.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.pill { margin-left: auto; font-size: 12px; padding: 2px 10px; border-radius: 10px; border: 1px solid var(--border); color: var(--muted); }
+.pill.up { color: var(--ok); border-color: var(--ok); }
+.pill.down { color: var(--bad); border-color: var(--bad); }
+main { flex: 1; min-height: 0; display: flex; }
+.tab { flex: 1; min-height: 0; display: none; }
+.tab.active { display: flex; }
+
+/* chat */
+#chat-tab aside { width: 290px; flex-shrink: 0; border-right: 1px solid var(--border); padding: 14px; overflow-y: auto; overflow-x: hidden; background: var(--panel); }
+aside h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 16px 0 6px; }
+aside h3:first-child { margin-top: 0; }
+.row { display: flex; align-items: center; gap: 8px; margin: 4px 0; }
+.hint { font-size: 12px; color: var(--muted); }
+.warn { font-size: 12px; color: var(--warn); background: var(--warn-bg); border-radius: 4px; padding: 3px 6px; margin: 2px 0 6px 22px; }
+.tool-row label { display: flex; gap: 6px; align-items: flex-start; cursor: pointer; }
+.chat-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+#banner { display: none; margin: 10px 16px 0; padding: 8px 12px; border-radius: 6px; background: var(--warn-bg); color: var(--warn); border: 1px solid var(--warn); }
+#messages { flex: 1; overflow-y: auto; padding: 16px 24px; }
+.msg { max-width: 900px; margin: 0 auto 14px; }
+.msg .who { font-size: 12px; color: var(--muted); margin-bottom: 2px; }
+.msg.user .body { background: var(--user); border-radius: 8px; padding: 8px 12px; white-space: pre-wrap; word-wrap: break-word; }
+.msg.assistant .body > * { margin-top: 6px; }
+.text p { margin: 0 0 8px; }
+.text h1, .text h2, .text h3, .text h4 { margin: 10px 0 6px; font-size: 15px; }
+.text ul, .text ol { margin: 4px 0 8px; padding-left: 24px; }
+.text code { background: var(--code); padding: 1px 4px; border-radius: 4px; font: 13px ui-monospace, Consolas, monospace; }
+.text pre { background: var(--code); padding: 10px; border-radius: 6px; overflow-x: auto; position: relative; margin: 6px 0; }
+.text pre code { background: none; padding: 0; }
+.text pre .copy { position: absolute; top: 4px; right: 4px; font-size: 11px; padding: 1px 6px; opacity: .7; }
+details.think { border-left: 3px solid var(--border); padding: 2px 10px; color: var(--muted); }
+details.think summary { cursor: pointer; font-size: 12px; }
+details.think .tt { white-space: pre-wrap; font-size: 13px; margin-top: 4px; max-height: 360px; overflow-y: auto; }
+.toolcard { border: 1px solid var(--border); border-radius: 6px; background: var(--panel); font-size: 13px; }
+.toolcard .th { padding: 5px 10px; border-bottom: 1px solid var(--border); display: flex; gap: 8px; align-items: center; }
+.toolcard .th b { font-family: ui-monospace, Consolas, monospace; }
+.toolcard .th .st { margin-left: auto; font-size: 12px; color: var(--muted); }
+.toolcard pre { margin: 0; padding: 6px 10px; white-space: pre-wrap; word-break: break-word; font: 12px ui-monospace, Consolas, monospace; max-height: 260px; overflow-y: auto; }
+.toolcard .lbl { font-size: 11px; color: var(--muted); padding: 4px 10px 0; text-transform: uppercase; }
+.notice { font-size: 12px; color: var(--warn); }
+.error { color: var(--bad); background: none; border: 1px solid var(--bad); border-radius: 6px; padding: 6px 10px; }
+.cursor::after { content: "\25AE"; color: var(--accent); animation: blink 1s steps(2) infinite; }
+@keyframes blink { 50% { opacity: 0; } }
+.composer { border-top: 1px solid var(--border); padding: 10px 24px; background: var(--panel); }
+.composer .inner { max-width: 900px; margin: 0 auto; display: flex; gap: 8px; align-items: flex-end; }
+.composer textarea { flex: 1; min-height: 44px; max-height: 240px; }
+.empty { color: var(--muted); text-align: center; margin-top: 60px; }
+
+/* status bar */
+#statusbar { border-top: 1px solid var(--border); background: var(--panel); padding: 4px 16px; font-size: 12px; color: var(--muted);
+             display: flex; gap: 18px; flex-wrap: wrap; }
+#statusbar b { color: var(--text); font-weight: 600; }
+
+/* reliability */
+#rel-tab { overflow-y: auto; }
+.rel { max-width: 1150px; margin: 0 auto; padding: 16px 24px 40px; width: 100%; }
+.rel h2 { font-size: 15px; margin: 22px 0 8px; }
+.controls { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; }
+.controls label { display: flex; gap: 6px; align-items: center; }
+.progress { height: 6px; background: var(--border); border-radius: 3px; overflow: hidden; margin: 10px 0 4px; }
+.progress div { height: 100%; width: 0; background: var(--accent); transition: width .3s; }
+.cards { display: flex; gap: 10px; flex-wrap: wrap; margin: 10px 0; }
+.card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 8px 14px; min-width: 150px; }
+.card .v { font-size: 20px; font-weight: 600; }
+.card .k { font-size: 12px; color: var(--muted); }
+table { border-collapse: collapse; width: 100%; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; font-size: 13px; }
+th, td { text-align: left; padding: 5px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { font-weight: 600; color: var(--muted); font-size: 12px; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.good { color: var(--ok); font-weight: 600; } .bad { color: var(--bad); font-weight: 600; } .mid { color: var(--warn); font-weight: 600; }
+details.fail { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; margin: 6px 0; }
+details.fail summary { cursor: pointer; }
+details.fail pre { white-space: pre-wrap; word-break: break-word; background: var(--code); padding: 8px; border-radius: 4px; font: 12px ui-monospace, Consolas, monospace; max-height: 300px; overflow-y: auto; }
+.small { font-size: 12px; color: var(--muted); }
+  #statusbar .tps { font-size: 1.15em; }
+  #statusbar .fit { font-weight: 600; padding: 0 8px; border-radius: 9px; background: #e8f3ea; color: #1d6b34; }
+</style>
+</head>
+<body>
+<header>
+  <h1><span>GDX</span> chat</h1>
+  <div class="tabs">
+    <button data-tab="chat-tab" class="active">Chat</button>
+    <button data-tab="rel-tab">Reliability</button>
+  </div>
+  <div id="pill" class="pill">checking...</div>
+</header>
+
+<main>
+<!-- ================= CHAT ================= -->
+<section id="chat-tab" class="tab active">
+  <aside>
+    <h3>Generation</h3>
+    <div class="row"><label><input type="checkbox" id="thinking"> Thinking</label></div>
+    <div class="hint">Qwen3 reasons before answering (slower, often better on hard tasks).</div>
+    <div class="row" style="margin-top:10px">Temperature
+      <input type="range" id="temp-range" min="0" max="1.5" step="0.05" style="flex:1;min-width:0">
+      <input type="number" id="temp" min="0" max="2" step="0.05" style="width:64px">
+    </div>
+    <div class="hint">0 = greedy: the same output every time.</div>
+    <div class="row" style="margin-top:10px">Max tokens <input type="number" id="max-tokens" min="1" placeholder="no limit" style="width:110px"></div>
+
+    <h3>System prompt</h3>
+    <textarea id="system" rows="4" placeholder="Optional, e.g. You are a concise assistant."></textarea>
+
+    <h3>Tools</h3>
+    <div id="tools"></div>
+
+    <h3>Chat</h3>
+    <div class="row"><button id="clear">Clear chat</button></div>
+  </aside>
+  <div class="chat-main">
+    <div id="banner"></div>
+    <div id="messages"><div class="empty">Ask GDX something.</div></div>
+    <div class="composer">
+      <div class="inner">
+        <textarea id="input" rows="2" placeholder="Message (Enter to send, Shift+Enter for a new line)"></textarea>
+        <button id="send" class="primary">Send</button>
+        <button id="stop" style="display:none">Stop</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= RELIABILITY ================= -->
+<section id="rel-tab" class="tab">
+  <div class="rel">
+    <div class="controls">
+      <label>Runs per task <input type="number" id="r-n" min="1" max="50" value="3" style="width:60px"></label>
+      <label><input type="checkbox" id="r-07"> also at temperature 0.7</label>
+      <label><input type="checkbox" id="r-think"> thinking</label>
+      <label>Label <input type="text" id="r-label" placeholder="e.g. experts 6" style="width:160px"></label>
+      <button id="r-run" class="primary">Run suite</button>
+      <button id="r-stop" disabled>Stop</button>
+      <span id="r-tasks" class="small"></span>
+    </div>
+    <div class="small" style="margin-top:6px">Every task always runs at temperature 0 (greedy). The suite uses whatever settings the model server
+      was started with; to compare settings, restart <code>gdx serve</code> with other flags (for example <code>--experts 8</code>) and run again.
+      Runs are saved in <code>chat/results/</code>. Tasks live in <code>chat/tasks.json</code>.</div>
+    <div id="r-server" class="small" style="margin-top:6px"></div>
+    <div class="progress"><div id="r-bar"></div></div>
+    <div id="r-progress" class="small"></div>
+    <div id="r-cards" class="cards"></div>
+    <div id="r-table"></div>
+    <h2 id="r-fail-h" style="display:none">Failures</h2>
+    <div id="r-fails"></div>
+    <h2>Compare runs <button id="r-refresh" style="font-size:12px;padding:1px 8px;margin-left:8px">refresh</button></h2>
+    <div class="small" style="margin-bottom:6px">Tick two or more runs to compare them task by task.</div>
+    <div id="r-runs"></div>
+    <div id="r-compare" style="margin-top:12px"></div>
+  </div>
+</section>
+</main>
+
+<div id="statusbar">
+  <span id="s-fit" class="fit" style="display:none"></span>
+  <span>model <b id="s-model">-</b></span>
+  <span>ctx <b id="s-ctx">-</b></span>
+  <span>gen <b id="s-tps" class="tps">-</b> tok/s</span>
+  <span>prompt <b id="s-pps">-</b> tok/s</span>
+  <span>draft accepted <b id="s-draft">-</b></span>
+  <span>ctx used <b id="s-used">-</b></span>
+  <span id="s-settings"></span>
+</div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const LS = "gdx_chat_v1";
+let state = {history: [], thinking: true, temp: 0.7, maxTokens: "", system: "", tools: null};
+let status = {up: false, props: null};
+let busy = false, controller = null;
+
+function save() { try { localStorage.setItem(LS, JSON.stringify(state)); } catch (e) {} }
+function load() { try { Object.assign(state, JSON.parse(localStorage.getItem(LS) || "{}")); } catch (e) {} }
+
+async function api(path, body) {
+  const opt = body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)};
+  const r = await fetch(path, opt);
+  const j = await r.json();
+  if (!r.ok && !j.ok) throw new Error(j.error || j.message || ("HTTP " + r.status));
+  return j;
+}
+
+/* ---------- markdown-ish rendering (input is escaped first) ---------- */
+function inline(s) {
+  // s is escaped text; split on `code` so nothing inside code is formatted
+  return s.split(/(`[^`\n]+`)/).map((p) => {
+    if (/^`[^`\n]+`$/.test(p)) return "<code>" + p.slice(1, -1) + "</code>";
+    return p.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>").replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,;:!?]|$)/g, "$1<i>$2</i>");
+  }).join("");
+}
+function mdText(src) {
+  const lines = esc(src).split("\n");
+  let html = "", list = null, para = [];
+  const flushPara = () => { if (para.length) { html += "<p>" + para.map(inline).join("<br>") + "</p>"; para = []; } };
+  const closeList = () => { if (list) { html += "</" + list + ">"; list = null; } };
+  for (const line of lines) {
+    let m;
+    if (!line.trim()) { flushPara(); closeList(); continue; }
+    if ((m = line.match(/^(#{1,6})\s+(.*)$/))) { flushPara(); closeList(); const n = Math.min(4, m[1].length); html += `<h${n}>${inline(m[2])}</h${n}>`; continue; }
+    if ((m = line.match(/^\s*[-*+\u2022]\s+(.*)$/)) || (m = line.match(/^\s*\d+[.)]\s+(.*)$/))) {
+      const kind = /^\s*\d/.test(line) ? "ol" : "ul";
+      flushPara();
+      if (list !== kind) { closeList(); html += "<" + kind + ">"; list = kind; }
+      html += "<li>" + inline(m[1]) + "</li>";
+      continue;
+    }
+    closeList();
+    para.push(line);
+  }
+  flushPara(); closeList();
+  return html;
+}
+function md(src) {
+  const parts = String(src || "").split("```");
+  let html = "";
+  parts.forEach((p, i) => {
+    if (i % 2 === 0) { html += mdText(p); return; }
+    const nl = p.indexOf("\n");
+    const code = nl >= 0 ? p.slice(nl + 1) : p;
+    html += '<pre><button class="copy" type="button">copy</button><code>' + esc(code.replace(/\n$/, "")) + "</code></pre>";
+  });
+  return html;
+}
+document.addEventListener("click", (e) => {
+  if (e.target.classList.contains("copy")) {
+    const code = e.target.parentElement.querySelector("code").textContent;
+    navigator.clipboard && navigator.clipboard.writeText(code);
+    e.target.textContent = "copied"; setTimeout(() => (e.target.textContent = "copy"), 1200);
+  }
+});
+function pretty(s) {
+  if (typeof s !== "string") return JSON.stringify(s, null, 2);
+  try { return JSON.stringify(JSON.parse(s), null, 2); } catch (e) { return s; }
+}
+
+/* ---------- chat view: a turn = list of blocks ---------- */
+function blockEl(b) {
+  if (b.kind === "think") {
+    const words = b.text.trim() ? b.text.trim().split(/\s+/).length : 0;
+    const open = b.el && b.el.open;
+    return `<details class="think"${open ? " open" : ""}><summary>Thinking${b.live ? "..." : ""} (${words} words)</summary><div class="tt">${esc(b.text.trim())}</div></details>`;
+  }
+  if (b.kind === "text") return `<div class="text">${md(b.text)}</div>`;
+  if (b.kind === "tool") {
+    const st = b.result == null ? "running..." : (b.ms != null ? b.ms + " ms" : "done");
+    return `<div class="toolcard"><div class="th">tool <b>${esc(b.name)}</b><span class="st">${st}</span></div>
+      <div class="lbl">arguments</div><pre>${esc(pretty(b.args))}</pre>
+      ${b.result == null ? "" : `<div class="lbl">result</div><pre>${esc(pretty(b.result))}</pre>`}</div>`;
+  }
+  if (b.kind === "notice") return `<div class="notice">${esc(b.text)}</div>`;
+  if (b.kind === "error") return `<div class="error">${esc(b.text)}</div>`;
+  return "";
+}
+function renderTurn(el, blocks, live) {
+  // keep <details> open state across re-renders
+  const opened = [...el.querySelectorAll("details.think")].map((d) => d.open);
+  let k = 0;
+  el.innerHTML = blocks.map((b) => { if (b.kind === "think") b.el = {open: opened[k++] || false}; return blockEl(b); }).join("") +
+    (live ? '<div class="text cursor"></div>' : "");
+}
+function newMsgEl(role) {
+  const box = $("messages");
+  const empty = box.querySelector(".empty"); if (empty) empty.remove();
+  const el = document.createElement("div");
+  el.className = "msg " + role;
+  el.innerHTML = `<div class="who">${role === "user" ? "You" : "GDX"}</div><div class="body"></div>`;
+  box.appendChild(el);
+  return el.querySelector(".body");
+}
+function nearBottom() { const m = $("messages"); return m.scrollHeight - m.scrollTop - m.clientHeight < 120; }
+function scrollDown() { const m = $("messages"); m.scrollTop = m.scrollHeight; }
+
+function renderHistory() {
+  $("messages").innerHTML = "";
+  const h = state.history;
+  if (!h.length) { $("messages").innerHTML = '<div class="empty">Ask GDX something.</div>'; return; }
+  let blocks = null, body = null;
+  const results = {};
+  h.forEach((m) => { if (m.role === "tool") results[m.tool_call_id] = m.content; });
+  const flush = () => { if (blocks && body) renderTurn(body, blocks, false); blocks = null; body = null; };
+  for (const m of h) {
+    if (m.role === "user") { flush(); newMsgEl("user").textContent = m.content; continue; }
+    if (m.role === "assistant") {
+      if (!blocks) { blocks = []; body = newMsgEl("assistant"); }
+      if (m._reasoning) blocks.push({kind: "think", text: m._reasoning});
+      if (m.content) blocks.push({kind: "text", text: m.content});
+      for (const tc of m.tool_calls || []) blocks.push({kind: "tool", id: tc.id, name: tc.function.name, args: tc.function.arguments, result: results[tc.id] ?? "(no result)"});
+      if (m._error) blocks.push({kind: "error", text: m._error});
+    }
+  }
+  flush();
+  scrollDown();
+}
+
+/* ---------- sending ---------- */
+async function send() {
+  const text = $("input").value.trim();
+  if (!text || busy) return;
+  $("input").value = "";
+  state.history.push({role: "user", content: text});
+  save();
+  newMsgEl("user").textContent = text;
+  scrollDown();
+  const body = newMsgEl("assistant");
+  const blocks = [];
+  let roundText = "", roundReason = "", committed = true, pending = false;
+  const redraw = () => {
+    if (pending) return; pending = true;
+    requestAnimationFrame(() => { pending = false; const stick = nearBottom(); renderTurn(body, blocks, busy); if (stick) scrollDown(); });
+  };
+  const last = () => blocks[blocks.length - 1];
+  setBusy(true);
+  controller = new AbortController();
+  const req = {messages: state.history.filter((m) => !m._local), tools: enabledTools(), temperature: state.temp, thinking: state.thinking,
+               system: state.system, max_tokens: state.maxTokens ? parseInt(state.maxTokens) : null};
+  try {
+    const r = await fetch("/api/chat", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(req), signal: controller.signal});
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, {stream: true});
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i); buf = buf.slice(i + 1);
+        if (!line.trim()) continue;
+        const ev = JSON.parse(line);
+        switch (ev.t) {
+          case "round": roundText = ""; roundReason = ""; committed = false; for (const b of blocks) b.live = false; break;
+          case "reasoning":
+            roundReason += ev.text;
+            if (last() && last().kind === "think" && last().live) last().text += ev.text; else blocks.push({kind: "think", text: ev.text, live: true});
+            break;
+          case "content":
+            roundText += ev.text;
+            if (last() && last().kind === "think") last().live = false;
+            if (last() && last().kind === "text") last().text += ev.text; else blocks.push({kind: "text", text: ev.text});
+            break;
+          case "tool_call": blocks.push({kind: "tool", id: ev.id, name: ev.name, args: ev.arguments, result: null}); break;
+          case "tool_result": { const b = blocks.find((x) => x.kind === "tool" && x.id === ev.id); if (b) { b.result = ev.result; b.ms = ev.ms; } break; }
+          case "message":
+            if (ev.message.role === "assistant") { ev.message._reasoning = roundReason; committed = true; }
+            state.history.push(ev.message);
+            break;
+          case "timings": showTimings(ev.timings); break;
+          case "notice": blocks.push({kind: "notice", text: ev.text}); break;
+          case "error":
+            blocks.push({kind: "error", text: ev.message});
+            if (ev.down) setDown(ev.message);
+            state.history.push({role: "assistant", content: "", _error: ev.message, _local: true});
+            break;
+          case "done": break;
+        }
+        redraw();
+      }
+    }
+  } catch (e) {
+    if (e.name === "AbortError") {
+      blocks.push({kind: "notice", text: "Stopped."});
+    } else {
+      blocks.push({kind: "error", text: "Connection to chat/server.py failed: " + e.message});
+    }
+  }
+  // keep the history valid: commit partial text, give every tool call a result
+  if (!committed && roundText) state.history.push({role: "assistant", content: roundText + " [stopped]", _reasoning: roundReason});
+  const answered = new Set(state.history.filter((m) => m.role === "tool").map((m) => m.tool_call_id));
+  for (const m of [...state.history]) for (const tc of m.tool_calls || []) if (!answered.has(tc.id)) {
+    state.history.push({role: "tool", tool_call_id: tc.id, name: tc.function.name, content: '{"error": "stopped by user"}'});
+    answered.add(tc.id);
+  }
+  setBusy(false);
+  for (const b of blocks) b.live = false;
+  renderTurn(body, blocks, false);
+  save();
+}
+function setBusy(b) {
+  busy = b;
+  $("send").style.display = b ? "none" : "";
+  $("stop").style.display = b ? "" : "none";
+}
+
+/* ---------- settings ---------- */
+let toolList = [];
+function enabledTools() { return toolList.filter((t) => state.tools[t.id]).map((t) => t.id); }
+async function initTools() {
+  try { toolList = await api("/api/tools"); } catch (e) { toolList = []; }
+  if (!state.tools) state.tools = {};
+  for (const t of toolList) if (!(t.id in state.tools)) state.tools[t.id] = t.default;
+  $("tools").innerHTML = toolList.map((t) => `<div class="tool-row"><label><input type="checkbox" data-tool="${esc(t.id)}" ${state.tools[t.id] ? "checked" : ""}>
+    <span>${esc(t.label)}</span></label>${t.warning ? `<div class="warn">${esc(t.warning)}</div>` : ""}</div>`).join("");
+  $("tools").querySelectorAll("input").forEach((el) => el.addEventListener("change", () => { state.tools[el.dataset.tool] = el.checked; save(); }));
+}
+function initSettings() {
+  $("thinking").checked = state.thinking;
+  $("temp").value = state.temp; $("temp-range").value = state.temp;
+  $("max-tokens").value = state.maxTokens || "";
+  $("system").value = state.system || "";
+  $("thinking").onchange = () => { state.thinking = $("thinking").checked; save(); };
+  $("temp-range").oninput = () => { state.temp = parseFloat($("temp-range").value); $("temp").value = state.temp; save(); };
+  $("temp").onchange = () => { let v = parseFloat($("temp").value); if (isNaN(v) || v < 0) v = 0; state.temp = v; $("temp").value = v; $("temp-range").value = v; save(); };
+  $("max-tokens").onchange = () => { state.maxTokens = $("max-tokens").value; save(); };
+  $("system").oninput = () => { state.system = $("system").value; save(); };
+  $("clear").onclick = () => { if (busy) return; state.history = []; save(); renderHistory(); };
+  $("send").onclick = send;
+  $("stop").onclick = () => controller && controller.abort();
+  $("input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
+}
+
+/* ---------- status ---------- */
+function fmt(x, d = 1) { return x == null || isNaN(x) ? "-" : Number(x).toFixed(d); }
+function showTimings(t) {
+  $("s-tps").textContent = fmt(t.predicted_per_second);
+  $("s-pps").textContent = fmt(t.prompt_per_second, 0);
+  $("s-draft").textContent = t.draft_n ? `${t.draft_n_accepted}/${t.draft_n} (${fmt(100 * t.draft_n_accepted / t.draft_n, 0)}%)` : "-";
+  const used = (t.cache_n || 0) + (t.prompt_n || 0) + (t.predicted_n || 0);
+  const nctx = status.props && status.props.n_ctx;
+  $("s-used").textContent = nctx ? `${used}/${nctx}` : String(used);
+}
+function setDown(msg) {
+  $("banner").style.display = "block";
+  $("banner").textContent = msg;
+  $("pill").className = "pill down"; $("pill").textContent = "model offline";
+}
+function settingsText(s) {
+  if (!s) return "";
+  const parts = [];
+  if (s.experts != null) parts.push("experts " + s.experts);
+  if (s.draft) parts.push("draft " + s.draft);
+  if (s.leader) parts.push("leader on");
+  if (s.cache_mib) parts.push("cache " + s.cache_mib + " MiB");
+  if (s.kv && s.kv !== "f16") parts.push("kv " + s.kv);
+  return parts.join(", ");
+}
+async function pollStatus(withSettings) {
+  try {
+    const s = await api("/api/status" + (withSettings ? "?settings=1" : ""));
+    if (!withSettings && status.settings) s.settings = status.settings;
+    status = s;
+    if (s.up) {
+      $("banner").style.display = "none";
+      $("pill").className = "pill up"; $("pill").textContent = "model online";
+    } else if (s.loading) {
+      $("banner").style.display = "block"; $("banner").textContent = s.error;
+      $("pill").className = "pill"; $("pill").textContent = "loading model";
+    } else {
+      setDown(s.error || "Model server is not reachable. Start it with: gdx serve");
+    }
+    if (s.props) { $("s-model").textContent = s.props.model || "-"; $("s-ctx").textContent = s.props.n_ctx || "-"; }
+    if (s.fit) { const f = $("s-fit"); f.textContent = `${s.fit.model_gb} GB model on a ${s.fit.vram_gb} GB GPU`; f.title = s.fit.gpu; f.style.display = ""; }
+    $("s-settings").textContent = settingsText(s.settings);
+    $("r-server").textContent = s.up ? `Model server: ${s.props ? s.props.model : "?"}, ctx ${s.props ? s.props.n_ctx : "?"}` +
+      (s.settings ? " | " + settingsText(s.settings) : " | settings: could not read the llama-server command line") : (s.error || "");
+  } catch (e) {
+    $("pill").className = "pill down"; $("pill").textContent = "chat server offline";
+  }
+}
+
+/* ---------- reliability ---------- */
+let relTimer = null;
+const pct = (x) => x == null ? "-" : Math.round(100 * x) + "%";
+const cls = (x) => x == null ? "" : x >= 0.999 ? "good" : x >= 0.5 ? "mid" : "bad";
+function rateCell(r) {
+  if (!r || !r.done) return '<td class="num">-</td>';
+  const x = r.passes / r.done;
+  return `<td class="num ${cls(x)}">${r.passes}/${r.done}</td>`;
+}
+function renderSuite(v) {
+  $("r-run").disabled = v.running; $("r-stop").disabled = !v.running;
+  $("r-bar").style.width = v.total ? (100 * v.done / v.total) + "%" : "0";
+  let p = v.running ? `Running ${v.done}/${v.total}: ${v.current}` : (v.total ? `Finished ${v.done}/${v.total}` : "");
+  if (v.error) p += (p ? " - " : "") + v.error;
+  if (v.file) p += ` - saved results/${v.file}`;
+  $("r-progress").textContent = p;
+  if (!v.rows || !v.rows.length) { $("r-table").innerHTML = ""; $("r-cards").innerHTML = ""; $("r-fails").innerHTML = ""; $("r-fail-h").style.display = "none"; return; }
+  const temps = v.config ? v.config.temps : [0];
+  // cards
+  let cards = "";
+  for (const t of temps) {
+    const rs = v.rows.filter((r) => r.temp === t);
+    const done = rs.reduce((a, r) => a + r.done, 0), pass = rs.reduce((a, r) => a + r.passes, 0);
+    const s = v.summary && v.summary[String(t)];
+    cards += `<div class="card"><div class="v ${cls(done ? pass / done : null)}">${done ? pct(pass / done) : "-"}</div><div class="k">pass rate at temp ${t} (${pass}/${done})</div></div>`;
+    if (s) cards += `<div class="card"><div class="v">${s.tasks_all_pass}/${s.tasks}</div><div class="k">tasks passing every run (temp ${t})</div></div>`;
+    if (s && s.tok_s) cards += `<div class="card"><div class="v">${fmt(s.tok_s)}</div><div class="k">mean tok/s (temp ${t})${s.draft_accept != null ? ", draft accept " + pct(s.draft_accept) : ""}</div></div>`;
+  }
+  $("r-cards").innerHTML = cards;
+  // table: one row per task
+  const ids = [...new Set(v.rows.map((r) => r.id))];
+  let h = `<table><tr><th>Task</th><th>Category</th>${temps.map((t) => `<th class="num">temp ${t}</th>`).join("")}<th class="num">tok/s</th></tr>`;
+  for (const id of ids) {
+    const rs = temps.map((t) => v.rows.find((r) => r.id === id && r.temp === t));
+    const tps = rs.map((r) => r && r.tok_s).filter((x) => x);
+    h += `<tr><td>${esc(id)}</td><td>${esc(rs[0].category)}</td>${rs.map(rateCell).join("")}<td class="num">${tps.length ? fmt(tps.reduce((a, b) => a + b) / tps.length) : "-"}</td></tr>`;
+  }
+  $("r-table").innerHTML = h + "</table>";
+  // failures
+  let f = "";
+  for (const r of v.rows) for (const t of r.trials) if (!t.pass) {
+    f += `<details class="fail"><summary><b>${esc(r.id)}</b> <span class="small">temp ${r.temp}</span> - ${esc(t.failures.join(" | "))}</summary>
+      <div class="small">output (${t.finish_reason || "?"}, ${t.predicted_n} tokens${t.tok_s ? ", " + t.tok_s + " tok/s" : ""}):</div><pre>${esc(t.output || "(empty)")}</pre>
+      ${t.tool_calls && t.tool_calls.length ? `<div class="small">tool calls:</div><pre>${esc(t.tool_calls.map((c) => c.name + " " + JSON.stringify(c.args) + "\n  -> " + c.result).join("\n"))}</pre>` : ""}
+      ${t.reasoning ? `<div class="small">thinking (first 2000 chars):</div><pre>${esc(t.reasoning)}</pre>` : ""}</details>`;
+  }
+  $("r-fail-h").style.display = f ? "" : "none";
+  $("r-fails").innerHTML = f;
+}
+async function pollSuite() {
+  try {
+    const v = await api("/api/suite");
+    renderSuite(v);
+    if (v.running) { relTimer = setTimeout(pollSuite, 1000); }
+    else { relTimer = null; loadRuns(); }
+  } catch (e) { relTimer = setTimeout(pollSuite, 3000); }
+}
+async function startSuite() {
+  try {
+    await api("/api/suite/start", {n: parseInt($("r-n").value) || 3, also_07: $("r-07").checked, thinking: $("r-think").checked, label: $("r-label").value});
+  } catch (e) { $("r-progress").textContent = "Could not start: " + e.message; return; }
+  if (!relTimer) pollSuite();
+}
+let runs = [];
+const selected = new Set();
+async function loadRuns() {
+  try { runs = await api("/api/results"); } catch (e) { runs = []; }
+  if (!runs.length) { $("r-runs").innerHTML = '<div class="small">No saved runs yet.</div>'; $("r-compare").innerHTML = ""; return; }
+  let h = `<table><tr><th></th><th>Time</th><th>Label</th><th>Model</th><th>Settings</th><th class="num">ctx</th><th>Think</th><th class="num">N</th>
+    <th class="num">pass @0</th><th class="num">pass @0.7</th><th class="num">tok/s</th><th>File</th></tr>`;
+  for (const r of runs) {
+    const s0 = r.summary && r.summary["0"], s7 = r.summary && r.summary["0.7"];
+    const tps = s0 && s0.tok_s ? s0.tok_s : s7 && s7.tok_s;
+    h += `<tr><td><input type="checkbox" data-file="${esc(r.file)}" ${selected.has(r.file) ? "checked" : ""}></td>
+      <td>${esc((r.timestamp || "").replace("T", " "))}${r.complete ? "" : ' <span class="small">(partial)</span>'}</td><td>${esc(r.label || "")}</td>
+      <td>${esc(r.model || "-")}</td><td>${esc(settingsText(r.settings) || "-")}</td><td class="num">${esc(r.n_ctx || "-")}</td>
+      <td>${r.config && r.config.thinking ? "on" : "off"}</td><td class="num">${r.config ? r.config.n : "-"}</td>
+      <td class="num ${cls(s0 && s0.pass_rate)}">${s0 ? pct(s0.pass_rate) : "-"}</td><td class="num ${cls(s7 && s7.pass_rate)}">${s7 ? pct(s7.pass_rate) : "-"}</td>
+      <td class="num">${fmt(tps)}</td><td><a href="/api/results/${encodeURIComponent(r.file)}" target="_blank">${esc(r.file)}</a></td></tr>`;
+  }
+  $("r-runs").innerHTML = h + "</table>";
+  $("r-runs").querySelectorAll("input[type=checkbox]").forEach((el) => el.addEventListener("change", () => {
+    if (el.checked) selected.add(el.dataset.file); else selected.delete(el.dataset.file);
+    renderCompare();
+  }));
+  renderCompare();
+}
+function renderCompare() {
+  const sel = runs.filter((r) => selected.has(r.file));
+  if (sel.length < 2) { $("r-compare").innerHTML = ""; return; }
+  const ids = [...new Set(sel.flatMap((r) => Object.keys(r.per_task || {})))];
+  // one column per (run, temperature that run used)
+  const cols = sel.flatMap((r) => (r.config ? r.config.temps : [0]).map((t) => ({r, t: String(t)})));
+  const head = cols.map((c) => `<th class="num">${esc(c.r.label || c.r.file.replace(".json", ""))}<br><span class="small">temp ${c.t}</span></th>`).join("");
+  let h = `<table><tr><th>Task</th>${head}</tr>`;
+  for (const id of ids) {
+    const vals = cols.map((c) => (c.r.per_task[id] || {})[c.t]);
+    const differ = new Set(vals.filter((x) => x != null)).size > 1;
+    h += `<tr><td>${differ ? "<b>" + esc(id) + "</b>" : esc(id)}</td>${vals.map((x) => `<td class="num ${cls(x)}">${pct(x)}</td>`).join("")}</tr>`;
+  }
+  const tot = cols.map((c) => c.r.summary && c.r.summary[c.t]);
+  h += `<tr><td><b>total</b></td>${tot.map((s) => `<td class="num ${cls(s && s.pass_rate)}"><b>${s ? pct(s.pass_rate) : "-"}</b></td>`).join("")}</tr>`;
+  h += `<tr><td>tok/s</td>${tot.map((s) => `<td class="num">${s ? fmt(s.tok_s) : "-"}</td>`).join("")}</tr>`;
+  $("r-compare").innerHTML = h + '</table><div class="small">Task names in bold differ between the selected runs. Partial runs show "-" for tasks they did not reach.</div>';
+}
+async function initRel() {
+  $("r-run").onclick = startSuite;
+  $("r-stop").onclick = () => api("/api/suite/stop", {});
+  $("r-refresh").onclick = loadRuns;
+  try { const t = await api("/api/tasks"); $("r-tasks").textContent = `${t.tasks.filter((x) => !x.disabled).length} tasks in tasks.json`; }
+  catch (e) { $("r-tasks").textContent = e.message; }
+  pollSuite();
+}
+
+/* ---------- tabs and start ---------- */
+document.querySelectorAll(".tabs button").forEach((b) => b.addEventListener("click", () => {
+  document.querySelectorAll(".tabs button").forEach((x) => x.classList.toggle("active", x === b));
+  document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.id === b.dataset.tab));
+  if (b.dataset.tab === "rel-tab") { pollStatus(true); loadRuns(); }
+}));
+load();
+initSettings();
+initTools();
+renderHistory();
+initRel();
+pollStatus(true);
+setInterval(() => { if (!busy) pollStatus(false); }, 5000);
+</script>
+</body>
+</html>

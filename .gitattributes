@@ -1,0 +1,8 @@
+# keep Windows scripts CRLF and shell scripts LF on every OS
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.sh text eol=lf
+gdx text eol=lf
+*.py text eol=lf
+# the llama.cpp patch must stay byte-exact (LF), or git apply fails
+patches/** -text

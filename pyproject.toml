@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gdx"
+version = "0.1.0"
+description = "GDX (Goldilox): run a 30B MoE model on an 8 GB NVIDIA GPU at ~94 tok/s"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = ["gguf", "numpy"]
+
+[project.urls]
+Homepage = "https://github.com/nathanpi8/gdx"
+
+# Install with `pip install -e .` (editable): gdx finds llama.cpp/, models/ and tools/ next to gdx.py.
+[project.scripts]
+gdx = "gdx:cli"
+
+[tool.setuptools]
+py-modules = ["gdx"]

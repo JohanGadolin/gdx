@@ -1,0 +1,3 @@
+# llama.cpp version that patches/llama.cpp-gdx.patch applies to (read by tools/setup_llama.*)
+repo https://github.com/ggml-org/llama.cpp
+commit e7cf044795a45a80a7882f2399a462ab7135e521

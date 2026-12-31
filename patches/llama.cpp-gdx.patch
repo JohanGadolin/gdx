@@ -1,0 +1,2146 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 189d4cb..c662a53 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1,4 +1,5 @@
+ #include "speculative.h"
++#include "goldi-timing.h"
+ 
+ #include "common.h"
+ #include "ggml.h"
+@@ -549,6 +550,110 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+     std::vector<float> features_buf;
+     std::vector<float> g_embd_buf;
+ 
++    // decoder rows of a small (verify) process() batch. The next draft() or process() call writes them,
++    // so the KV refresh shares a pass with the seed step and rejected rows are not computed.
++    struct defer_row {
++        llama_token  id;
++        llama_pos    pos;
++        llama_seq_id seq_id;
++    };
++    std::vector<defer_row> defer_rows;
++    std::vector<float>     defer_g;     // [defer_rows.size() * n_embd_dec]
++    std::vector<float>     defer_use_g; // copies of the rows in the current batch, see defer_begin()
++    bool    defer_on  = false;          // env GOLDI_EAGLE_DEFER=1 turns it on
++    int32_t defer_max = 16;             // larger batches are written at once
++
++    // fast path for small batches: process() only launches the encoder, draft() reads its output
++    // and writes the refresh rows in the seed pass, padded to n_max + 1 rows so that the pass keeps one shape
++    bool                 enc_pending = false;
++    size_t               enc_first   = 0;   // first row of defer_rows that waits for the encoder output
++    std::vector<int32_t> enc_src;           // encoder output row of each waiting row
++    std::vector<int32_t> enc_beg;           // [n_seq] first encoder row of the seq, -1 if none
++    std::vector<int32_t> enc_end;           // [n_seq] last encoder row of the seq
++    std::vector<int32_t> accept_ig;         // [n_seq] row given by accept() while the encoder output is not read, -1 if none
++
++    // read the encoder output of the fast path and complete the state that needs it
++    void defer_materialize() {
++        if (!enc_pending) {
++            return;
++        }
++        enc_pending = false;
++        const float * g = llama_get_embeddings_nextn(params.ctx_dft);
++        GGML_ASSERT(g && "EAGLE3 encoder produced no output.");
++        const size_t row_bytes = (size_t) n_embd_dec * sizeof(float);
++        for (size_t j = 0; j < enc_src.size(); ++j) {
++            std::memcpy(defer_g.data() + (enc_first + j) * n_embd_dec, g + (size_t) enc_src[j] * n_embd_dec, row_bytes);
++        }
++        enc_src.clear();
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            const int32_t beg = enc_beg[seq_id];
++            if (beg < 0) {
++                continue;
++            }
++            const int32_t n_rows = enc_end[seq_id] - beg + 1;
++            verify_g[seq_id].resize((size_t) n_rows * n_embd_dec);
++            std::memcpy(verify_g[seq_id].data(), g + (size_t) beg * n_embd_dec, row_bytes * n_rows);
++            const int32_t i_g = accept_ig[seq_id] >= 0 ? accept_ig[seq_id] : n_rows - 1;
++            std::memcpy(pending_g_last[seq_id].data(), g + (size_t) (beg + i_g) * n_embd_dec, row_bytes);
++            enc_beg[seq_id]   = -1;
++            accept_ig[seq_id] = -1;
++        }
++    }
++
++    // drop the deferred rows of seq_id at or after pos
++    void defer_drop_from(llama_seq_id seq_id, llama_pos pos) {
++        size_t w = 0;
++        for (size_t r = 0; r < defer_rows.size(); ++r) {
++            if (defer_rows[r].seq_id == seq_id && defer_rows[r].pos >= pos) {
++                continue;
++            }
++            if (w != r) {
++                defer_rows[w] = defer_rows[r];
++                std::memmove(defer_g.data() + w * n_embd_dec, defer_g.data() + r * n_embd_dec, (size_t) n_embd_dec * sizeof(float));
++            }
++            ++w;
++        }
++        defer_rows.resize(w);
++        defer_g.resize(w * n_embd_dec);
++    }
++
++    // the batch keeps pointers into defer_use_g: reserve it so that it does not move
++    void defer_begin() {
++        defer_use_g.clear();
++        defer_use_g.reserve(defer_g.size());
++    }
++
++    // add the deferred rows of seq_id that are still needed: above the KV end and below pos_end and the boundary pos
++    void defer_add(llama_seq_id seq_id, llama_pos pos_end) {
++        const llama_pos dft_pos_max = llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id);
++        for (size_t r = 0; r < defer_rows.size(); ++r) {
++            const auto & d = defer_rows[r];
++            if (d.seq_id != seq_id || d.pos <= dft_pos_max || d.pos >= pos_end || d.pos >= pending_pos_last[seq_id]) {
++                continue;
++            }
++            const size_t off = defer_use_g.size();
++            defer_use_g.insert(defer_use_g.end(), defer_g.begin() + r * n_embd_dec, defer_g.begin() + (r + 1) * n_embd_dec);
++            const int32_t idx = batch.add(d.id, d.pos, seq_id, /*output=*/ false);
++            batch.set_embd(idx, { defer_use_g.data() + off, 1, (size_t) n_embd_dec });
++        }
++    }
++
++    void defer_drop(llama_seq_id seq_id) {
++        size_t w = 0;
++        for (size_t r = 0; r < defer_rows.size(); ++r) {
++            if (defer_rows[r].seq_id == seq_id) {
++                continue;
++            }
++            if (w != r) {
++                defer_rows[w] = defer_rows[r];
++                std::memmove(defer_g.data() + w * n_embd_dec, defer_g.data() + r * n_embd_dec, (size_t) n_embd_dec * sizeof(float));
++            }
++            ++w;
++        }
++        defer_rows.resize(w);
++        defer_g.resize(w * n_embd_dec);
++    }
++
+     common_speculative_impl_draft_eagle3(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3, n_seq, params.draft.n_max)
+         , params(params.draft)
+@@ -624,6 +729,13 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+         verify_g.assign(n_seq, std::vector<float>());
+         verify_pos_first.assign(n_seq, -1);
+         verify_g_rows.assign(n_seq, 0);
++
++        if (const char * e = getenv("GOLDI_EAGLE_DEFER")) {
++            defer_on = atoi(e) != 0;
++        }
++        enc_beg.assign(n_seq, -1);
++        enc_end.assign(n_seq, -1);
++        accept_ig.assign(n_seq, -1);
+     }
+ 
+     ~common_speculative_impl_draft_eagle3() override {
+@@ -705,11 +817,68 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+             }
+         }
+ 
++        defer_materialize();
++
++        const int32_t n_ubatch_dft = (int32_t) llama_n_ubatch(ctx_dft);
++
++        bool fast = defer_on && n_tokens <= defer_max && n_tokens <= n_ubatch_dft;
++        for (llama_seq_id seq_id = 0; fast && seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            const int32_t beg = i_batch_beg[seq_id];
++            const llama_pos pending_pos = pending_pos_last[seq_id];
++            if (beg >= 0 && pending_pos >= 0 && pending_pos + 1 == batch_in.tokens[beg].pos[0] &&
++                pending_pos > llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id)) {
++                fast = false; // the cross-ubatch bridge needs the slow path
++            }
++        }
++
++        if (fast) {
++            batch_enc.clear();
++            llama_pos pos = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), 0) + 1;
++            for (int32_t j = 0; j < n_tokens; ++j) {
++                batch_enc.add_embd({ features_buf.data() + (size_t) j * n_embd_enc, 1, (size_t) n_embd_enc }, &pos, 0, true);
++                pos++;
++            }
++            const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_ENCODE, batch_enc.get());
++            if (rc != 0) {
++                SPC_ERR("llama_process(ctx_dft) failed rc=%d (n_tokens=%d)\n", rc, (int) n_tokens);
++                return false;
++            }
++
++            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                if (i_batch_beg[seq_id] >= 0) {
++                    defer_drop_from(seq_id, batch_in.tokens[i_batch_beg[seq_id]].pos[0]);
++                }
++            }
++
++            enc_pending = true;
++            enc_first   = defer_rows.size();
++            enc_src.clear();
++            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                const int32_t beg = i_batch_beg[seq_id];
++                const int32_t end = i_batch_end[seq_id];
++                if (beg < 0 || end < 0) {
++                    continue;
++                }
++                for (int32_t k = beg; k < end; ++k) {
++                    defer_rows.push_back({ batch_in.tokens[k + 1].id, batch_in.tokens[k].pos[0], seq_id });
++                    enc_src.push_back(k);
++                }
++                verify_pos_first[seq_id] = batch_in.tokens[beg].pos[0];
++                pending_pos_last[seq_id] = batch_in.tokens[end].pos[0];
++                verify_g_rows[seq_id]    = end - beg + 1;
++                enc_beg[seq_id]          = beg;
++                enc_end[seq_id]          = end;
++                accept_ig[seq_id]        = -1;
++            }
++            defer_g.resize(defer_rows.size() * n_embd_dec);
++
++            return true;
++        }
++
+         g_embd_buf.resize((size_t) n_tokens * n_embd_dec);
+ 
+         // llama_process() requires the full encoder batch to fit in n_ubatch.
+         // Allow batch > ubatch: eagle3's per-token encoder can be chunked safely.
+-        const int32_t n_ubatch_dft = (int32_t) llama_n_ubatch(ctx_dft);
+         for (int32_t i = 0; i < n_tokens; i += n_ubatch_dft) {
+             const int32_t n_chunk = std::min(n_ubatch_dft, n_tokens - i);
+ 
+@@ -721,7 +890,11 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+                 pos++;
+             }
+ 
+-            const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_ENCODE, batch_enc.get());
++            int32_t rc;
++            {
++                goldi_scope gs(10, "e_enc_launch");
++                rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_ENCODE, batch_enc.get());
++            }
+             if (rc != 0) {
+                 SPC_ERR("llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
+                         rc, (int) n_chunk, (int) i);
+@@ -729,6 +902,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+             }
+ 
+             // g_embd has shape [n_chunk, n_embd_dec] in ctx_dft's pre-norm embeddings buffer.
++            goldi_scope gs_wait(11, "e_enc_wait");
+             const float * g_embd_chunk = llama_get_embeddings_nextn(ctx_dft);
+             GGML_ASSERT(g_embd_chunk && "EAGLE3 encoder produced no output.");
+             std::memcpy(g_embd_buf.data() + (size_t) i * n_embd_dec,
+@@ -752,6 +926,16 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+         //   (c) refresh deferred state — stash this ubatch's full g_embd into verify_g,
+         //       update pending_g_last / pending_pos_last to the last row.
+         batch.clear();
++        defer_begin();
++
++        // rows deferred by the previous call come first; rows at or after this batch are stale
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            if (i_batch_beg[seq_id] < 0) {
++                continue;
++            }
++            defer_add(seq_id, batch_in.tokens[i_batch_beg[seq_id]].pos[0]);
++            defer_drop(seq_id);
++        }
+ 
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             const int32_t beg = i_batch_beg[seq_id];
+@@ -790,6 +974,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+         }
+ 
+         if (batch.size() > 0) {
++            goldi_scope gs(12, "e_ref_launch");
+             const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+             if (rc != 0) {
+                 SPC_ERR("llama_process(ctx_dft) failed rc=%d (n_tokens=%d, ubatch_pos[0]=%d)\n",
+@@ -809,6 +994,11 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+         // keep track of which sequences are still drafting
+         int n_drafting = 0;
+         std::vector<bool> drafting(n_seq);
++        std::vector<int32_t> i_out(n_seq, -1); // batch index of the output row of each seq
++        std::vector<bool>    padded(n_seq, false);
++
++        defer_materialize();
++        defer_begin();
+ 
+         // Complete the deferred boundary pair (dp.id_last, pending_g_last) at memory
+         // pos pending_pos_last. dp.id_last is target's freshest sample (= corrected
+@@ -830,26 +1020,50 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+ 
+             llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, pending_pos_last[seq_id], -1);
+ 
++            const int32_t n_before = batch.size();
++            defer_add(seq_id, pending_pos_last[seq_id]);
++            defer_drop(seq_id);
++
+             const int32_t idx = batch.add(dp.id_last, pending_pos_last[seq_id], seq_id, true);
+             batch.set_embd(idx, { pending_g_last[seq_id].data(), 1, (size_t) n_embd_dec });
++            i_out[seq_id] = idx;
++
++            // pad to n_max + 1 rows after the seed: the causal mask hides them from it, they are removed after the pass
++            if (defer_on) {
++                const int32_t n_rows = batch.size() - n_before;
++                for (int32_t p = 0; p < params.n_max + 1 - n_rows; ++p) {
++                    const int32_t ip = batch.add(dp.id_last, pending_pos_last[seq_id] + 1 + p, seq_id, false);
++                    batch.set_embd(ip, { pending_g_last[seq_id].data(), 1, (size_t) n_embd_dec });
++                    padded[seq_id] = true;
++                }
++            }
+         }
+ 
+         if (batch.size() == 0) {
+             return;
+         }
+ 
+-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++        int ret;
++        {
++            goldi_scope gs(13, "e_seed_launch");
++            ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++        }
+         if (ret != 0) {
+             SPC_ERR("llama_process returned %d\n", ret);
+             return;
+         }
+ 
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            if (padded[seq_id]) {
++                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, pending_pos_last[seq_id] + 1, -1);
++            }
++        }
++
+         int i = 0;
+ 
+         while (n_drafting > 0) {
+-            int i_batch = 0;
+-
+             batch.clear();
++            goldi_scope gs_step(14, "e_sample_wait");
+ 
+             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                 if (!drafting[seq_id]) {
+@@ -858,10 +1072,9 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+ 
+                 auto * smpl = smpls[seq_id].get();
+ 
+-                common_sampler_sample(smpl, ctx_dft, i_batch, true);
++                common_sampler_sample(smpl, ctx_dft, i_out[seq_id], true);
+                 // pre-norm hidden state of this position becomes g_embd for the next step
+-                const float * prenorm = llama_get_embeddings_nextn_ith(ctx_dft, i_batch);
+-                ++i_batch;
++                const float * prenorm = llama_get_embeddings_nextn_ith(ctx_dft, i_out[seq_id]);
+ 
+                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
+ 
+@@ -897,6 +1110,15 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+ 
+                 const int32_t idx = batch.add(id, pending_pos_last[seq_id] + (i + 1), seq_id, true);
+                 batch.set_embd(idx, { prenorm, 1, (size_t) n_embd_dec });
++                i_out[seq_id] = idx;
++
++                // same shape as the seed pass, so that both passes use one CUDA graph
++                if (defer_on) {
++                    for (int32_t p = 0; p < params.n_max; ++p) {
++                        const int32_t ip = batch.add(id, pending_pos_last[seq_id] + (i + 1) + 1 + p, seq_id, false);
++                        batch.set_embd(ip, { prenorm, 1, (size_t) n_embd_dec });
++                    }
++                }
+             }
+ 
+             if (batch.size() == 0) {
+@@ -908,6 +1130,13 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
+                 break;
+             }
++            if (defer_on) {
++                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                    if (drafting[seq_id]) {
++                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, pending_pos_last[seq_id] + (i + 1) + 1, -1);
++                    }
++                }
++            }
+ 
+             ++i;
+         }
+@@ -936,6 +1165,10 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+ 
+         const int32_t i_g = std::min<int32_t>(n_accepted, n_rows - 1);
+         pending_pos_last[seq_id] = verify_pos_first[seq_id] + i_g;
++        if (enc_pending && enc_beg[seq_id] >= 0) {
++            accept_ig[seq_id] = i_g;
++            return;
++        }
+         std::memcpy(pending_g_last[seq_id].data(),
+                     verify_g[seq_id].data() + (size_t) i_g * n_embd_dec,
+                     (size_t) n_embd_dec * sizeof(float));
+@@ -3672,6 +3905,16 @@ void common_speculative_draft(common_speculative * spec) {
+ 
+             auto & result = *dp.result;
+ 
++            // env GOLDI_NGRAM_FIX=n: n-gram drafts must have exactly n tokens (cut longer, drop shorter), so the verify batch keeps one size
++            static const int ngram_fix = std::getenv("GOLDI_NGRAM_FIX") ? std::atoi(std::getenv("GOLDI_NGRAM_FIX")) : 0;
++            if (ngram_fix > 0 && !result.empty() && impl->type >= COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE && impl->type <= COMMON_SPECULATIVE_TYPE_NGRAM_CACHE) {
++                if ((int) result.size() < ngram_fix) {
++                    result.clear();
++                } else {
++                    result.resize(ngram_fix);
++                }
++            }
++
+             // a new draft has been sampled
+             if (dp.drafting && !result.empty()) {
+                 dp.drafting = false;
+diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu
+index 71ca337..781e372 100644
+--- a/ggml/src/ggml-cuda/internal-ops.cu
++++ b/ggml/src/ggml-cuda/internal-ops.cu
+@@ -1,6 +1,8 @@
+ #include "common-context.cuh"
+ #include "common-launch.cuh"
+ #include "internal-ops.cuh"
++
++#include <cstdlib>
+ #include "top-k-mask.cuh"
+ 
+ #include <algorithm>
+@@ -71,7 +73,9 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
+ #define CUDA_CACHE_MAX_SMEM (32*1024)
+ #define CUDA_CACHE_SHARE_MAX_TOKENS 8 // tokens of an assign with a share
+ 
+-static_assert(CUDA_CACHE_FILL_STREAMS + 2 == sizeof(ggml_cuda_internal_async::streams)/sizeof(cudaStream_t), "wrong number of side streams");
++#define CUDA_CACHE_PREFETCH_STREAM (CUDA_CACHE_FILL_STREAMS + 2) // copies of predicted experts, joined only by the next copy, an overwrite of their list or the end
++
++static_assert(CUDA_CACHE_FILL_STREAMS + 3 == sizeof(ggml_cuda_internal_async::streams)/sizeof(cudaStream_t), "wrong number of side streams");
+ 
+ struct cache_state {
+     int32_t     * map;      // [n_expert, n_layer], NULL for book
+@@ -479,7 +483,16 @@ static bool ggml_cuda_internal_cache_assign_supported(const ggml_tensor * op) {
+         ggml_cuda_internal_cache_assign_smem(op) <= CUDA_CACHE_MAX_SMEM;
+ }
+ 
++static void cache_stream_wait(ggml_cuda_internal_async & as, cudaStream_t dst, cudaStream_t src);
++
+ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    // a lookup takes prefetched experts as cached: the nodes after it must not read them before their copy ends
++    ggml_cuda_internal_async & as = *ctx.internal_async;
++    if (!as.prefetches.empty()) {
++        cache_stream_wait(as, ctx.stream(), as.streams[CUDA_CACHE_PREFETCH_STREAM]);
++        as.prefetches.clear();
++    }
++
+     const ggml_tensor * ids   = dst->src[0];
+     const ggml_tensor * carry = dst->src[7];
+     const int32_t       il    = dst->op_params[GGML_INTERNAL_OP_PARAMS + 0];
+@@ -599,12 +612,31 @@ static cudaStream_t cache_side_stream(ggml_cuda_internal_async & as, const int i
+     return as.streams[i];
+ }
+ 
++// GOLDI_FILL_SPLIT=0: a node that takes the result of a copy waits for all open copies, and the copies run side by side (default 1)
++static bool ggml_cuda_cache_fill_split() {
++    static const bool v = !std::getenv("GOLDI_FILL_SPLIT") || std::atoi(std::getenv("GOLDI_FILL_SPLIT")) != 0;
++    return v;
++}
++
+ static void cache_join_fills(ggml_backend_cuda_context & ctx) {
+     ggml_cuda_internal_async & as = *ctx.internal_async;
+     for (int i = 0; i < std::min<int>(as.fills.size(), CUDA_CACHE_FILL_STREAMS); ++i) {
+         cache_stream_wait(as, ctx.stream(), as.streams[i]);
+     }
+     as.fills.clear();
++    as.free_events.insert(as.free_events.end(), as.fill_events.begin(), as.fill_events.end());
++    as.fill_events.clear();
++}
++
++// the main stream waits only for the open copies up to fills[n - 1], the later ones stay open
++static void cache_join_fills_first(ggml_backend_cuda_context & ctx, const size_t n) {
++    ggml_cuda_internal_async & as = *ctx.internal_async;
++    for (size_t i = 0; i < n; ++i) {
++        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), as.fill_events[i], 0));
++    }
++    as.free_events.insert(as.free_events.end(), as.fill_events.begin(), as.fill_events.begin() + n);
++    as.fills.erase(as.fills.begin(), as.fills.begin() + n);
++    as.fill_events.erase(as.fill_events.begin(), as.fill_events.begin() + n);
+ }
+ 
+ // the copies run on side streams next to the nodes after them, until a node takes the result of one of them:
+@@ -614,8 +646,28 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
+     const ggml_tensor * rows = dst->src[1];
+     const int32_t       dim  = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
+     const char        * host = ggml_cuda_internal_cache_fill_host(dst);
++    const bool          pref = dst->op_params[GGML_INTERNAL_OP_PARAMS + 3] != 0;
+     GGML_ASSERT(host != nullptr);
+ 
++    // a prefetch copies to slots that its own assign took, no other open copy writes them: it waits only for the main stream
++    if (pref) {
++        cudaStream_t side = cache_side_stream(as, CUDA_CACHE_PREFETCH_STREAM);
++        cache_stream_wait(as, side, ctx.stream());
++        as.prefetches.push_back(dst);
++        // one stream for all the prefetches: more blocks keep more reads in flight over the bus
++        static const int n_blocks = std::getenv("GOLDI_PF_BLOCKS") ? std::max(1, std::atoi(std::getenv("GOLDI_PF_BLOCKS"))) : 3*CUDA_CACHE_FILL_BLOCKS;
++        const ggml_cuda_kernel_launch_params launch_params(dim3(n_blocks), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
++        ggml_cuda_kernel_launch(cache_fill, launch_params,
++            (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
++        return;
++    }
++
++    // the lookup before this copy may take prefetched experts as cached: the nodes after it wait for the prefetches
++    if (!as.prefetches.empty()) {
++        cache_stream_wait(as, ctx.stream(), as.streams[CUDA_CACHE_PREFETCH_STREAM]);
++        as.prefetches.clear();
++    }
++
+     // a copy to the rows of an open copy runs after it
+     for (const ggml_tensor * open : as.fills) {
+         if (cache_overlap(open->src[1], rows)) {
+@@ -624,7 +676,10 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
+         }
+     }
+ 
+-    cudaStream_t side = cache_side_stream(as, as.fills.size() % CUDA_CACHE_FILL_STREAMS);
++    // the third copy (down) runs after the second (gate) on its stream: up and gate share the bus and end first,
++    // so the second pass of up and gate can start while down is copied
++    const size_t k = as.fills.size();
++    cudaStream_t side = cache_side_stream(as, k == 2 && ggml_cuda_cache_fill_split() ? 1 : k % CUDA_CACHE_FILL_STREAMS);
+     cache_stream_wait(as, side, ctx.stream());
+     as.fills.push_back(dst);
+ 
+@@ -632,6 +687,15 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
+     const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
+     ggml_cuda_kernel_launch(cache_fill, launch_params,
+         (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
++
++    if (as.free_events.empty()) {
++        cudaEvent_t ev;
++        CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
++        as.free_events.push_back(ev);
++    }
++    as.fill_events.push_back(as.free_events.back());
++    as.free_events.pop_back();
++    CUDA_CHECK(cudaEventRecord(as.fill_events.back(), side));
+ }
+ 
+ // ggml_internal_cache_book: the part of ggml_internal_cache_assign that its result does not need, in place on lru:
+@@ -663,20 +727,22 @@ static bool cache_is_fill(const ggml_tensor * node) {
+     return id != nullptr && strcmp(id, "ggml_internal_cache_fill") == 0;
+ }
+ 
+-// true if the node takes the result of an open copy, also through views
+-// a copy that takes it only passes the list on
+-static bool cache_reads_fill(const ggml_cuda_internal_async & as, const ggml_tensor * node) {
++// the number of open copies that the node must wait for: 1 + the last open copy whose result it takes, also through views, 0 for none
++// a copy that takes it only passes the list on; each copy passes the list of the one before on, so its result follows all of them
++static size_t cache_reads_fill(const ggml_cuda_internal_async & as, const ggml_tensor * node) {
+     if (cache_is_fill(node)) {
+-        return false;
++        return 0;
+     }
++    size_t n = 0;
+     for (int j = 0; j < GGML_MAX_SRC; ++j) {
+         for (const ggml_tensor * src = node->src[j]; src != nullptr; src = ggml_cuda_is_view_or_noop(src) ? src->src[0] : nullptr) {
+-            if (std::find(as.fills.begin(), as.fills.end(), src) != as.fills.end()) {
+-                return true;
++            const auto it = std::find(as.fills.begin(), as.fills.end(), src);
++            if (it != as.fills.end()) {
++                n = std::max(n, size_t(it - as.fills.begin()) + 1);
+             }
+         }
+     }
+-    return false;
++    return n;
+ }
+ 
+ // a function of the host called from within the graph, e.g. to compute part of a layer on the CPU while the device computes the rest
+@@ -977,6 +1043,12 @@ static bool host_reads_call(const ggml_cuda_internal_async & as, const ggml_tens
+ #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+ 
+ ggml_cuda_internal_async::~ggml_cuda_internal_async() {
++    for (cudaEvent_t ev : fill_events) {
++        CUDA_CHECK(cudaEventDestroy(ev));
++    }
++    for (cudaEvent_t ev : free_events) {
++        CUDA_CHECK(cudaEventDestroy(ev));
++    }
+     if (event != nullptr) {
+         CUDA_CHECK(cudaEventDestroy(event));
+     }
+@@ -991,7 +1063,8 @@ ggml_cuda_internal_async::~ggml_cuda_internal_async() {
+ }
+ 
+ bool ggml_cuda_internal_async_open(const ggml_backend_cuda_context & ctx) {
+-    return !ctx.internal_async->fills.empty() || !ctx.internal_async->books.empty() || !ctx.internal_async->calls.empty();
++    return !ctx.internal_async->fills.empty() || !ctx.internal_async->books.empty() || !ctx.internal_async->calls.empty() ||
++        !ctx.internal_async->prefetches.empty();
+ }
+ 
+ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
+@@ -1018,13 +1091,28 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
+         as.books.clear();
+     }
+ 
++    // a prefetch joins at the end, or before a node that writes to the list that it reads
++    if (!as.prefetches.empty()) {
++        bool join_pref = node == nullptr;
++        for (size_t i = 0; i < as.prefetches.size() && !join_pref && !cache_is_fill(node); ++i) {
++            join_pref = cache_overlap(node, as.prefetches[i]) || cache_overlap(node, as.prefetches[i]->src[0]);
++        }
++        if (join_pref) {
++            cache_stream_wait(as, ctx.stream(), as.streams[CUDA_CACHE_PREFETCH_STREAM]);
++            as.prefetches.clear();
++        }
++    }
++
+     // a node that takes the result of an open copy, or writes to the list that an open copy reads
+-    join = node == nullptr || cache_reads_fill(as, node);
++    const size_t n_read = node == nullptr ? 0 : cache_reads_fill(as, node);
++    join = node == nullptr || (n_read > 0 && !ggml_cuda_cache_fill_split());
+     for (size_t i = 0; i < as.fills.size() && !join && !cache_is_fill(node); ++i) {
+         join = cache_overlap(node, as.fills[i]);
+     }
+     if (join && !as.fills.empty()) {
+         cache_join_fills(ctx);
++    } else if (n_read > 0) {
++        cache_join_fills_first(ctx, n_read);
+     }
+ 
+     // a node that takes the result of an open host call waits for its function
+diff --git a/ggml/src/ggml-cuda/internal-ops.cuh b/ggml/src/ggml-cuda/internal-ops.cuh
+index 43f6bff..5addefe 100644
+--- a/ggml/src/ggml-cuda/internal-ops.cuh
++++ b/ggml/src/ggml-cuda/internal-ops.cuh
+@@ -14,13 +14,16 @@ bool ggml_cuda_op_internal(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ 
+ // internal ops that run on side streams next to the nodes after them, per backend context
+ struct ggml_cuda_internal_async {
+-    cudaStream_t streams[5] = {};
++    cudaStream_t streams[6] = {};
+     cudaEvent_t  event      = nullptr;
+     cudaEvent_t  event_call = nullptr; // the arguments of the last host call are in host memory
+ 
+     std::vector<const ggml_tensor *> fills; // copies that did not join yet, in turn on the first streams
++    std::vector<cudaEvent_t>         fill_events; // the end of each open copy, same order as fills
++    std::vector<cudaEvent_t>         free_events; // events that no open copy uses
+     std::vector<const ggml_tensor *> books; // book ops that did not join yet, on the stream after them
+-    std::vector<const ggml_tensor *> calls; // host calls that did not join yet, on the last stream
++    std::vector<const ggml_tensor *> calls; // host calls that did not join yet, on the stream after the book stream
++    std::vector<const ggml_tensor *> prefetches; // copies of predicted experts that did not join yet, on the last stream
+ 
+     // a host call waits on a thread of the CUDA runtime until a thread of the application has called its function:
+     // the thread that queues the graph, or the one that waits for the backend (see ggml_cuda_internal_async_serve)
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index d5e9134..c1ec23c 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -11,6 +11,8 @@
+ #include "unary.cuh"
+ 
+ #include <cstdint>
++#include <climits>
++#include <cstdlib>
+ #include <type_traits>
+ 
+ // Per-architecture maximum batch size for which MMVQ should be used for MUL_MAT_ID.
+@@ -424,6 +426,463 @@ static __global__ void ggml_cuda_mmvq_kernel(
+     }
+ }
+ 
++
++// Small K, one token: each warp computes its own rows and its lanes split K, so short rows keep all lanes busy.
++// The default kernel splits K over the whole block, most threads have no K blocks when a row has few of them.
++// No bias, scales or shared expert (see ggml_cuda_mmvq_warp_supported).
++static constexpr int ggml_cuda_mmvq_warp_nwarps = 4;
++
++template <ggml_type type, bool has_fusion, int rows_per_warp>
++__launch_bounds__(ggml_cuda_mmvq_warp_nwarps*32, 1)
++static __global__ void ggml_cuda_mmvq_warp_kernel(
++        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, void * dst_ptr,
++        const ggml_type type_dst, const uint32_t ncols_x, const uint32_t nrows_dst, const uint3 nchannels_y, const uint32_t stride_row_x,
++        const uint32_t stride_col_y, const uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
++        const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
++        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst) {
++    constexpr ggml_cuda_mmvq_config config = ggml_cuda_mmvq_get_config(type, 1, GGML_CUDA_MMVQ_K_SMALL);
++    if constexpr (config.type == GGML_TYPE_COUNT) {
++        NO_DEVICE_CODE;
++        return;
++    }
++    const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
++    const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
++    const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
++
++    constexpr int qk              = ggml_cuda_type_traits<type>::qk;
++    constexpr int qi              = ggml_cuda_type_traits<type>::qi;
++    constexpr int vdr             = config.vdr;
++    constexpr int lanes_per_block = qi/vdr;
++    constexpr int blocks_per_iter = 32/lanes_per_block;
++    constexpr ggml_cuda_mmvq_vec_dot_t vec_dot_q_cuda = config.get_vec_dot();
++    static_assert(32 % lanes_per_block == 0, "a warp must hold whole K blocks");
++
++    const int      lane        = threadIdx.x;
++    const uint32_t row0        = (blockIdx.x*ggml_cuda_mmvq_warp_nwarps + threadIdx.y)*rows_per_warp;
++    const uint32_t channel_dst = blockIdx.y;
++    const uint32_t sample_dst  = blockIdx.z;
++
++    ggml_cuda_pdl_sync();
++    if (row0 >= nrows_dst) {
++        return;
++    }
++    const int64_t offset_dst = sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0;
++
++    const auto write_row = [&](const int i, const float v) {
++        if (type_dst == GGML_TYPE_BF16) {
++            ((nv_bfloat16 *) dst_ptr)[offset_dst + i] = ggml_cuda_cast<nv_bfloat16>(v);
++        } else {
++            ((float *) dst_ptr)[offset_dst + i] = v;
++        }
++    };
++
++    uint32_t channel_x;
++    uint32_t channel_y;
++    if (ids) {
++        const int32_t id = ids[channel_dst];
++        if (id < 0) {
++            // a negative id skips the expert, its rows of the result are zero
++            if (lane < rows_per_warp && row0 + lane < nrows_dst) {
++                write_row(lane, 0.0f);
++            }
++            return;
++        }
++        channel_x = id;
++        channel_y = fastmodulo(channel_dst, nchannels_y);
++    } else {
++        channel_x = fastdiv(channel_dst, channel_ratio);
++        channel_y = channel_dst;
++    }
++    const uint32_t sample_x = fastdiv(sample_dst, sample_ratio);
++
++    [[maybe_unused]] const void * vgate = has_fusion ? fusion.gate : nullptr;
++    [[maybe_unused]] const bool use_gate = has_fusion && vgate != nullptr;
++
++    const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_dst*stride_sample_y + channel_y*stride_channel_y;
++    const int blocks_per_row_x = ncols_x / qk;
++
++    int row_off[rows_per_warp];
++#pragma unroll
++    for (int i = 0; i < rows_per_warp; ++i) {
++        // rows past the end read the last row, their results are not written
++        row_off[i] = sample_x*stride_sample_x + channel_x*stride_channel_x + min(row0 + i, nrows_dst - 1)*stride_row_x;
++    }
++
++    float tmp[rows_per_warp]      = { 0.0f };
++    float tmp_gate[rows_per_warp] = { 0.0f };
++
++    const int kqs = vdr * (lane % lanes_per_block);
++    for (int kbx = lane / lanes_per_block; kbx < blocks_per_row_x; kbx += blocks_per_iter) {
++        const int kby = kbx * (qk/QK8_1);
++#pragma unroll
++        for (int i = 0; i < rows_per_warp; ++i) {
++            tmp[i] += vec_dot_q_cuda(vx, &y[kby], row_off[i] + kbx, kqs);
++            if constexpr (has_fusion) {
++                if (use_gate) {
++                    tmp_gate[i] += vec_dot_q_cuda(vgate, &y[kby], row_off[i] + kbx, kqs);
++                }
++            }
++        }
++    }
++
++#pragma unroll
++    for (int i = 0; i < rows_per_warp; ++i) {
++        float v = warp_reduce_sum<32>(tmp[i]);
++        if constexpr (has_fusion) {
++            if (use_gate) {
++                const float g = warp_reduce_sum<32>(tmp_gate[i]);
++                switch (fusion.glu_op) {
++                    case GGML_GLU_OP_SWIGLU:       v *= ggml_cuda_op_silu_single(g); break;
++                    case GGML_GLU_OP_GEGLU:        v *= ggml_cuda_op_gelu_single(g); break;
++                    case GGML_GLU_OP_SWIGLU_OAI:   v = ggml_cuda_op_swiglu_oai_single(g, v); break;
++                    case GGML_GLU_OP_SWIGLU_CLAMP: v = ggml_cuda_op_swiglu_clamp_single(g, v, fusion.glu_limit); break;
++                    default:                       v *= g; break;
++                }
++            }
++        }
++        if (lane == i && row0 + i < nrows_dst) {
++            write_row(i, v);
++        }
++    }
++    GGML_UNUSED(stride_col_y);
++    GGML_UNUSED(stride_col_dst);
++}
++
++// the warp kernel takes the place of the small-K kernel for these types, for one token without bias, scales or shared expert
++// GOLDI_MMVQ_WARP=0 turns it off, GOLDI_MMVQ_WARP_R=1|2|4 sets the rows per warp (default 4)
++static int ggml_cuda_mmvq_warp_rows() {
++    static const int r = [] {
++        const char * e = getenv("GOLDI_MMVQ_WARP");
++        if (e && atoi(e) == 0) {
++            return 0;
++        }
++        const char * er = getenv("GOLDI_MMVQ_WARP_R");
++        const int v = er ? atoi(er) : 4;
++        return v == 1 || v == 2 ? v : 4;
++    }();
++    return r;
++}
++
++static constexpr bool ggml_cuda_mmvq_warp_type(ggml_type type) {
++    return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
++        type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0;
++}
++
++static bool ggml_cuda_mmvq_warp_supported(const ggml_cuda_mm_fusion_args_device & fusion, int warp_size) {
++    return warp_size == 32 && fusion.x_bias == nullptr && fusion.gate_bias == nullptr && fusion.x_scale == nullptr &&
++        fusion.gate_scale == nullptr && fusion.shared_up == nullptr;
++}
++
++// Split dot product: load_w reads and unpacks the weights of one lane once, load_y reads the q8_1 values of one column,
++// dot combines them. With it a lane reads each weight once for all columns. ok is false for types without a split.
++template <ggml_type type, int vdr>
++struct ggml_cuda_mmvq_split {
++    static constexpr bool ok = false;
++};
++
++template <int vdr>
++struct ggml_cuda_mmvq_split<GGML_TYPE_Q3_K, vdr> {
++    static constexpr bool ok = true;
++    struct w_t { int vl[vdr]; int vh[vdr]; int sc[3]; float d; };
++    struct y_t { int u[vdr*QR3_K]; float d8[QR3_K]; };
++
++    static __device__ __forceinline__ void load_w(w_t & w, const void * GGML_CUDA_RESTRICT vx, const int kbx, const int iqs) {
++        const block_q3_K * b = (const block_q3_K *) vx + kbx;
++        const int bq8_offset = QR3_K * (iqs / (QI3_K/2));
++        const int iqs8       = iqs % QI8_1;
++        w.d = b->d;
++#pragma unroll
++        for (int j = 0; j < vdr; ++j) {
++            w.vl[j] = get_int_b2(b->qs, iqs + j);
++            w.vh[j] = get_int_b2(b->hmask, iqs8 + j) >> bq8_offset;
++        }
++        const int sc_shift = 8 * (iqs8 / (QI8_1/2)) + 4 * (iqs / (QI3_K/2));
++#pragma unroll
++        for (int l = 0; l < 3; ++l) {
++            w.sc[l] = get_int_b2(b->scales, l) >> sc_shift;
++        }
++    }
++
++    static __device__ __forceinline__ void load_y(y_t & y, const block_q8_1 * GGML_CUDA_RESTRICT bq8_1, const int iqs) {
++        const int bq8_offset = QR3_K * (iqs / (QI3_K/2));
++        const int iqs8       = iqs % QI8_1;
++#pragma unroll
++        for (int i = 0; i < QR3_K; ++i) {
++#pragma unroll
++            for (int j = 0; j < vdr; ++j) {
++                y.u[vdr*i + j] = get_int_b4(bq8_1[bq8_offset + i].qs, iqs8 + j);
++            }
++            y.d8[i] = __low2float(bq8_1[bq8_offset + i].ds);
++        }
++    }
++
++    static __device__ __forceinline__ float dot(const w_t & w, const y_t & y) {
++        return vec_dot_q3_K_q8_1_impl_mmvq<vdr>(w.vl, w.vh, y.u, w.sc, w.d, y.d8);
++    }
++};
++
++template <>
++struct ggml_cuda_mmvq_split<GGML_TYPE_Q4_K, 2> {
++    static constexpr bool ok = true;
++    struct w_t { int v[2]; uint32_t scm; half2 dm; };
++    struct y_t { int u[2*QR4_K]; float d8[QR4_K]; };
++
++    static __device__ __forceinline__ void load_w(w_t & w, const void * GGML_CUDA_RESTRICT vx, const int kbx, const int iqs) {
++        const block_q4_K * b = (const block_q4_K *) vx + kbx;
++        const int bq8_offset = QR4_K * ((iqs/2) / (QI8_1/2));
++        const int * q4 = (const int *)(b->qs + 16 * bq8_offset + 4 * ((iqs/2)%4));
++        w.v[0] = q4[0];
++        w.v[1] = q4[4];
++
++        const uint16_t * scales = (const uint16_t *) b->scales;
++        const int j  = bq8_offset/2;
++        const int jm = j & 1;
++        const uint32_t s0 = scales[jm + 0];
++        const uint32_t s2 = scales[jm + 2];
++        const uint32_t s4 = scales[jm + 4];
++        const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
++        const uint32_t a0 = ((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi);
++        const uint32_t a1 = ((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi);
++        // bytes 0, 1: scales, bytes 2, 3: mins
++        w.scm = (a0 & 0xffff) | (a1 << 16);
++        w.dm  = b->dm;
++    }
++
++    static __device__ __forceinline__ void load_y(y_t & y, const block_q8_1 * GGML_CUDA_RESTRICT bq8_1, const int iqs) {
++        const int bq8_offset = QR4_K * ((iqs/2) / (QI8_1/2));
++#pragma unroll
++        for (int i = 0; i < QR4_K; ++i) {
++            const block_q8_1 * bq8i = bq8_1 + bq8_offset + i;
++            y.d8[i] = __low2float(bq8i->ds);
++            const int * q8 = (const int *) bq8i->qs + ((iqs/2)%4);
++            y.u[2*i + 0] = q8[0];
++            y.u[2*i + 1] = q8[4];
++        }
++    }
++
++    static __device__ __forceinline__ float dot(const w_t & w, const y_t & y) {
++        const uint8_t sc[2] = { uint8_t(w.scm), uint8_t(w.scm >> 8) };
++        const uint8_t m[2]  = { uint8_t(w.scm >> 16), uint8_t(w.scm >> 24) };
++        return vec_dot_q4_K_q8_1_impl_vmmq(w.v, y.u, sc, m, w.dm, y.d8);
++    }
++};
++
++// Multi-token MoE grouped by expert: blockIdx.y = token*n_used + slot selects a pair.
++// If no lower pair uses the same expert, the block computes every pair that uses this expert, so it reads the expert weights once.
++// Other blocks have no work.
++// Each warp computes its own rows, its lanes split K, as in ggml_cuda_mmvq_warp_kernel.
++static constexpr int ggml_cuda_mmvq_group_max_pairs = 64;
++
++template <ggml_type type, bool has_fusion, int rows_per_warp, int max_cols>
++__launch_bounds__(ggml_cuda_mmvq_warp_nwarps*32, 1)
++static __global__ void ggml_cuda_mmvq_group_kernel(
++        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, void * dst_ptr,
++        const ggml_type type_dst, const uint32_t ncols_x, const uint32_t nrows_dst, const uint3 nchannels_y, const uint32_t stride_row_x,
++        const uint32_t stride_col_y, const uint32_t stride_col_dst, const uint32_t stride_channel_x, const uint32_t stride_channel_y,
++        const uint32_t stride_channel_dst, const uint32_t ncols_dst, const uint3 n_used_fd, const uint32_t ids_stride) {
++    constexpr ggml_cuda_mmvq_config config = ggml_cuda_mmvq_get_config(type, 1, GGML_CUDA_MMVQ_K_SMALL);
++    if constexpr (config.type == GGML_TYPE_COUNT) {
++        NO_DEVICE_CODE;
++        return;
++    }
++    const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
++    const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
++    const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
++
++    constexpr int qk              = ggml_cuda_type_traits<type>::qk;
++    constexpr int qi              = ggml_cuda_type_traits<type>::qi;
++    constexpr int vdr             = config.vdr;
++    constexpr int lanes_per_block = qi/vdr;
++    constexpr int blocks_per_iter = 32/lanes_per_block;
++    constexpr ggml_cuda_mmvq_vec_dot_t vec_dot_q_cuda = config.get_vec_dot();
++    static_assert(32 % lanes_per_block == 0, "a warp must hold whole K blocks");
++    using split_t = ggml_cuda_mmvq_split<type, vdr>;
++
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
++    NO_DEVICE_CODE;
++#else
++    constexpr uint32_t full = 0xffffffff;
++    const int      lane     = threadIdx.x;
++    const uint32_t n_used   = n_used_fd.z;
++    const uint32_t n_pairs  = ncols_dst*n_used;
++    const int      p_self   = blockIdx.y;
++    const uint32_t row0     = (blockIdx.x*ggml_cuda_mmvq_warp_nwarps + threadIdx.y)*rows_per_warp;
++
++    ggml_cuda_pdl_sync();
++    if (row0 >= nrows_dst) {
++        return;
++    }
++
++    // pair p = token*n_used + slot, lane l holds pairs l and l + 32
++    const auto load_id = [&](const uint32_t p) {
++        return p < n_pairs ? ids[fastmodulo(p, n_used_fd) + fastdiv(p, n_used_fd)*ids_stride] : INT_MIN;
++    };
++    const int id_self = load_id(p_self);
++    const int id0     = load_id(lane);
++    const int id1     = n_pairs > 32 ? load_id(lane + 32) : INT_MIN;
++
++    // only the block of the first pair that uses an expert works, it computes all pairs of that expert
++    const uint64_t list = __ballot_sync(full, id0 == id_self) | (uint64_t(__ballot_sync(full, id1 == id_self)) << 32);
++    if ((list & ((uint64_t(1) << p_self) - 1)) != 0) {
++        return;
++    }
++
++    const auto write_row = [&](const uint32_t p, const int i, const float v) {
++        const int64_t off = int64_t(fastmodulo(p, n_used_fd))*stride_channel_dst + int64_t(fastdiv(p, n_used_fd))*stride_col_dst + row0 + i;
++        if (type_dst == GGML_TYPE_BF16) {
++            ((nv_bfloat16 *) dst_ptr)[off] = ggml_cuda_cast<nv_bfloat16>(v);
++        } else {
++            ((float *) dst_ptr)[off] = v;
++        }
++    };
++
++    if (id_self < 0) {
++        // a negative id skips the expert, its rows of the result are zero
++        if (lane < rows_per_warp && row0 + lane < nrows_dst) {
++            for (uint64_t b = list; b; b &= b - 1) {
++                write_row(__ffsll(b) - 1, lane, 0.0f);
++            }
++        }
++        return;
++    }
++    const int expert = id_self;
++
++    [[maybe_unused]] const void * vgate = has_fusion ? fusion.gate : nullptr;
++    [[maybe_unused]] const bool use_gate = has_fusion && vgate != nullptr;
++
++    const int blocks_per_row_x = ncols_x / qk;
++
++    int row_off[rows_per_warp];
++#pragma unroll
++    for (int i = 0; i < rows_per_warp; ++i) {
++        // rows past the end read the last row, their results are not written
++        row_off[i] = expert*stride_channel_x + min(row0 + i, nrows_dst - 1)*stride_row_x;
++    }
++    const int kqs = vdr * (lane % lanes_per_block);
++
++    // more pairs than max_cols (repeated ids in one token) read the weights again
++    uint64_t rem = list;
++    while (rem) {
++        int pj[max_cols];
++        int nc = 0;
++#pragma unroll
++        for (int j = 0; j < max_cols; ++j) {
++            pj[j] = rem ? __ffsll(rem) - 1 : -1;
++            if (rem) {
++                rem &= rem - 1;
++                nc = j + 1;
++            }
++        }
++
++        const block_q8_1 * ys[max_cols];
++#pragma unroll
++        for (int j = 0; j < max_cols; ++j) {
++            const int p = pj[j] < 0 ? pj[0] : pj[j];
++            ys[j] = ((const block_q8_1 *) vy) + fastmodulo(fastmodulo(p, n_used_fd), nchannels_y)*stride_channel_y + fastdiv(p, n_used_fd)*stride_col_y;
++        }
++
++        float tmp[rows_per_warp][max_cols]      = { { 0.0f } };
++        float tmp_gate[rows_per_warp][max_cols] = { { 0.0f } };
++
++        for (int kbx = lane / lanes_per_block; kbx < blocks_per_row_x; kbx += blocks_per_iter) {
++            const int kby = kbx * (qk/QK8_1);
++            if constexpr (split_t::ok) {
++                // read the q8_1 values of each column once, then each weight once for all columns
++                typename split_t::y_t yv[max_cols];
++#pragma unroll
++                for (int j = 0; j < max_cols; ++j) {
++                    if (j < nc) {
++                        split_t::load_y(yv[j], &ys[j][kby], kqs);
++                    }
++                }
++#pragma unroll
++                for (int i = 0; i < rows_per_warp; ++i) {
++                    typename split_t::w_t w;
++                    split_t::load_w(w, vx, row_off[i] + kbx, kqs);
++#pragma unroll
++                    for (int j = 0; j < max_cols; ++j) {
++                        if (j < nc) {
++                            tmp[i][j] += split_t::dot(w, yv[j]);
++                        }
++                    }
++                    if constexpr (has_fusion) {
++                        if (use_gate) {
++                            split_t::load_w(w, vgate, row_off[i] + kbx, kqs);
++#pragma unroll
++                            for (int j = 0; j < max_cols; ++j) {
++                                if (j < nc) {
++                                    tmp_gate[i][j] += split_t::dot(w, yv[j]);
++                                }
++                            }
++                        }
++                    }
++                }
++            } else {
++#pragma unroll
++                for (int i = 0; i < rows_per_warp; ++i) {
++#pragma unroll
++                    for (int j = 0; j < max_cols; ++j) {
++                        if (j < nc) {
++                            tmp[i][j] += vec_dot_q_cuda(vx, &ys[j][kby], row_off[i] + kbx, kqs);
++                            if constexpr (has_fusion) {
++                                if (use_gate) {
++                                    tmp_gate[i][j] += vec_dot_q_cuda(vgate, &ys[j][kby], row_off[i] + kbx, kqs);
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++        }
++
++#pragma unroll
++        for (int j = 0; j < max_cols; ++j) {
++            if (j >= nc) {
++                break;
++            }
++            const int p = pj[j];
++#pragma unroll
++            for (int i = 0; i < rows_per_warp; ++i) {
++                float v = warp_reduce_sum<32>(tmp[i][j]);
++                if constexpr (has_fusion) {
++                    if (use_gate) {
++                        const float g = warp_reduce_sum<32>(tmp_gate[i][j]);
++                        switch (fusion.glu_op) {
++                            case GGML_GLU_OP_SWIGLU:       v *= ggml_cuda_op_silu_single(g); break;
++                            case GGML_GLU_OP_GEGLU:        v *= ggml_cuda_op_gelu_single(g); break;
++                            case GGML_GLU_OP_SWIGLU_OAI:   v = ggml_cuda_op_swiglu_oai_single(g, v); break;
++                            case GGML_GLU_OP_SWIGLU_CLAMP: v = ggml_cuda_op_swiglu_clamp_single(g, v, fusion.glu_limit); break;
++                            default:                       v *= g; break;
++                        }
++                    }
++                }
++                if (lane == i && row0 + i < nrows_dst) {
++                    write_row(p, i, v);
++                }
++            }
++        }
++    }
++#endif // defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
++}
++
++// GOLDI_MMVQ_GROUP=1 turns the grouped multi-token kernel on (default off), GOLDI_MMVQ_GROUP_R=1|2|4 sets the rows per warp (default 2)
++static int ggml_cuda_mmvq_group_rows() {
++    static const int r = [] {
++        const char * e = getenv("GOLDI_MMVQ_GROUP");
++        if (!e || atoi(e) == 0) {
++            return 0;
++        }
++        const char * er = getenv("GOLDI_MMVQ_GROUP_R");
++        const int v = er ? atoi(er) : 2;
++        return v == 1 || v == 4 ? v : 2;
++    }();
++    return r;
++}
++
++static constexpr bool ggml_cuda_mmvq_group_type(ggml_type type) {
++    return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
++}
++
+ // Dedicated MoE multi-token kernel.
+ // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
+ // Block: (warp_size, ncols_dst) - each warp handles one token independently.
+@@ -437,7 +896,7 @@ static __global__ void ggml_cuda_mmvq_moe_kernel(
+         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
+         const uint32_t stride_row_x, const uint32_t stride_col_y, uint32_t stride_col_dst,
+         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+-        const uint32_t ncols_dst, const uint32_t ids_stride) {
++        const uint32_t ncols_dst, const uint32_t ids_stride, const uint32_t flags) {
+     typedef ggml_cuda_float_type_t<type_dst> dst_t;
+ 
+     const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
+@@ -445,6 +904,14 @@ static __global__ void ggml_cuda_mmvq_moe_kernel(
+     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
+     dst_t         * GGML_CUDA_RESTRICT dst = dst_ptr;
+ 
++    // flags bit 0: blockIdx.x is the channel, so the blocks of all channels for the same rows run at the same time,
++    // and a second read of the same expert rows (two tokens, one expert) is an L2 hit
++    // flags bit 1: for small K, spread (row, K block) units over the lanes
++    const bool     channel_fast = flags & 1;
++    const uint32_t block_row = channel_fast ? blockIdx.y : blockIdx.x;
++    const uint32_t block_ch  = channel_fast ? blockIdx.x : blockIdx.y;
++    const uint32_t n_ch      = channel_fast ? gridDim.x  : gridDim.y;
++
+     constexpr ggml_cuda_mmvq_config config = ggml_cuda_mmvq_get_config_moe(type, 1, GGML_CUDA_MMVQ_K_DEFAULT);
+     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+@@ -455,7 +922,7 @@ static __global__ void ggml_cuda_mmvq_moe_kernel(
+     constexpr ggml_cuda_mmvq_vec_dot_t vec_dot_q_cuda = config.get_vec_dot();
+     static_assert(vec_dot_q_cuda != nullptr, "unsupported vdr");
+ 
+-    const bool shared_expert = has_fusion && fusion.shared_up && blockIdx.y == gridDim.y - 1;
++    const bool shared_expert = has_fusion && fusion.shared_up && block_ch == n_ch - 1;
+     if (shared_expert) {
+         vx = fusion.shared_up;
+         dst = (dst_t *) fusion.shared_dst;
+@@ -486,11 +953,11 @@ static __global__ void ggml_cuda_mmvq_moe_kernel(
+     }
+ 
+     const uint32_t token_idx   = threadIdx.y;
+-    const int      row0        = c_rows_per_block*blockIdx.x;
++    const int      row0        = c_rows_per_block*block_row;
+     const int      blocks_per_row_x = ncols_x / qk;
+     constexpr int  blocks_per_iter  = vdr * warp_size / qi;
+ 
+-    const uint32_t channel_dst = shared_expert ? 0 : blockIdx.y;
++    const uint32_t channel_dst = shared_expert ? 0 : block_ch;
+ 
+     if (token_idx >= ncols_dst) {
+         return;
+@@ -515,16 +982,40 @@ static __global__ void ggml_cuda_mmvq_moe_kernel(
+     float tmp[c_rows_per_block] = {0.0f};
+     float tmp_gate[c_rows_per_block] = {0.0f};
+ 
+-    for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+-        const int kby = kbx * (qk/QK8_1);
++    if (c_rows_per_block > 1 && blocks_per_row_x % blocks_per_iter != 0 && (flags & 2)) {
++        // K is not a multiple of the blocks of one warp step: the lanes take (row, K block) units of all rows, so no lane is idle
+         const int kqs = vdr * (threadIdx.x % (qi/vdr));
+-
++        for (int u = threadIdx.x / (qi/vdr); u < c_rows_per_block*blocks_per_row_x; u += blocks_per_iter) {
++            const int r   = u / blocks_per_row_x;
++            const int kbx = u - r*blocks_per_row_x;
++            const int kby = kbx * (qk/QK8_1);
++            const float v = vec_dot_q_cuda(vx, &y[kby], kbx_offset + r*stride_row_x + kbx, kqs);
+ #pragma unroll
+-        for (int i = 0; i < c_rows_per_block; ++i) {
+-            tmp[i] += vec_dot_q_cuda(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
++            for (int i = 0; i < c_rows_per_block; ++i) {
++                tmp[i] += r == i ? v : 0.0f;
++            }
+             if constexpr (has_fusion) {
+                 if (use_gate) {
+-                    tmp_gate[i] += vec_dot_q_cuda(vgate, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
++                    const float g = vec_dot_q_cuda(vgate, &y[kby], kbx_offset + r*stride_row_x + kbx, kqs);
++#pragma unroll
++                    for (int i = 0; i < c_rows_per_block; ++i) {
++                        tmp_gate[i] += r == i ? g : 0.0f;
++                    }
++                }
++            }
++        }
++    } else {
++        for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
++            const int kby = kbx * (qk/QK8_1);
++            const int kqs = vdr * (threadIdx.x % (qi/vdr));
++
++#pragma unroll
++            for (int i = 0; i < c_rows_per_block; ++i) {
++                tmp[i] += vec_dot_q_cuda(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
++                if constexpr (has_fusion) {
++                    if (use_gate) {
++                        tmp_gate[i] += vec_dot_q_cuda(vgate, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
++                    }
+                 }
+             }
+         }
+@@ -610,9 +1101,26 @@ static void ggml_cuda_mmvq_moe_launch(
+         const uint32_t ncols_dst, const uint32_t ids_stride,
+         const int warp_size, const int nchannels_dst, cudaStream_t stream) {
+ 
+-    constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
++    // GOLDI_MMVQ_MOE_RPB=2|4 sets the rows per block, default: 4 for small K (fixed cost per row is a large share there), else 2
++    static const int rpb_env = [] {
++        const char * e = getenv("GOLDI_MMVQ_MOE_RPB");
++        return e ? atoi(e) : 0;
++    }();
++    const int rows_per_block = rpb_env == 2 || rpb_env == 4 ? rpb_env : (ncols_x <= 1024 ? 4 : 2);
+     const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
+-    const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
++    // GOLDI_MMVQ_CHFAST=0 turns the channel-fast block order off (default on)
++    static const bool channel_fast = [] {
++        const char * e = getenv("GOLDI_MMVQ_CHFAST");
++        return !e || atoi(e) != 0;
++    }();
++    // GOLDI_MMVQ_UNITS=1 turns the small-K lane units on (default off: no gain measured, y is read again for each unit)
++    static const bool units = [] {
++        const char * e = getenv("GOLDI_MMVQ_UNITS");
++        return e && atoi(e) != 0;
++    }();
++    const uint32_t flags = (channel_fast ? 1 : 0) | (units ? 2 : 0);
++    const int  nch        = nchannels_dst + (fusion.shared_up != nullptr);
++    const dim3 block_nums = channel_fast ? dim3(nch, nblocks_rows) : dim3(nblocks_rows, nch);
+     const dim3 block_dims(warp_size, ncols_dst);
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+ 
+@@ -623,26 +1131,33 @@ static void ggml_cuda_mmvq_moe_launch(
+             vx, vy, ids, fusion, dst_d, ncols_x, nchannels_y, nrows_x,
+             stride_row_x, stride_col_y, stride_col_dst,
+             stride_channel_x, stride_channel_y, stride_channel_dst,
+-            ncols_dst, ids_stride);
++            ncols_dst, ids_stride, flags);
+     };
+-
+-    switch (type_dst) {
+-        case GGML_TYPE_F32:
+-            if (has_fusion) {
+-                launch(ggml_cuda_mmvq_moe_kernel<type, rows_per_block, true,  GGML_TYPE_F32>, (float *) dst);
+-            } else {
+-                launch(ggml_cuda_mmvq_moe_kernel<type, rows_per_block, false, GGML_TYPE_F32>, (float *) dst);
+-            }
+-            break;
+-        case GGML_TYPE_BF16:
+-            if (has_fusion) {
+-                launch(ggml_cuda_mmvq_moe_kernel<type, rows_per_block, true,  GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
+-            } else {
+-                launch(ggml_cuda_mmvq_moe_kernel<type, rows_per_block, false, GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
+-            }
+-            break;
+-        default:
+-            GGML_ABORT("fatal error");
++    const auto pick = [&](auto rpb_tag) {
++        constexpr int rpb = decltype(rpb_tag)::value;
++        switch (type_dst) {
++            case GGML_TYPE_F32:
++                if (has_fusion) {
++                    launch(ggml_cuda_mmvq_moe_kernel<type, rpb, true,  GGML_TYPE_F32>, (float *) dst);
++                } else {
++                    launch(ggml_cuda_mmvq_moe_kernel<type, rpb, false, GGML_TYPE_F32>, (float *) dst);
++                }
++                break;
++            case GGML_TYPE_BF16:
++                if (has_fusion) {
++                    launch(ggml_cuda_mmvq_moe_kernel<type, rpb, true,  GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
++                } else {
++                    launch(ggml_cuda_mmvq_moe_kernel<type, rpb, false, GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
++                }
++                break;
++            default:
++                GGML_ABORT("fatal error");
++        }
++    };
++    if (rows_per_block == 4) {
++        pick(std::integral_constant<int, 4>{});
++    } else {
++        pick(std::integral_constant<int, 2>{});
+     }
+ }
+ 
+@@ -719,6 +1234,47 @@ static void ggml_cuda_mmvq_switch_ncols_dst(
+ 
+     const bool has_ids = ids != nullptr;
+ 
++    if constexpr (ggml_cuda_mmvq_group_type(type) && ggml_cuda_mmvq_has_config(type, 1, GGML_CUDA_MMVQ_K_SMALL)) {
++        const int rpw = ggml_cuda_mmvq_group_rows();
++        const int n_pairs = ncols_dst*nchannels_dst;
++        if (has_ids && ncols_dst > 1 && rpw > 0 && n_pairs <= ggml_cuda_mmvq_group_max_pairs && ggml_cuda_mmvq_warp_supported(fusion, warp_size)) {
++            const int rows_per_block = ggml_cuda_mmvq_warp_nwarps*rpw;
++            const dim3 gblock_nums((nrows_x + rows_per_block - 1) / rows_per_block, n_pairs, 1);
++            const dim3 gblock_dims(32, ggml_cuda_mmvq_warp_nwarps);
++            const ggml_cuda_kernel_launch_params gparams(gblock_nums, gblock_dims, 0, stream);
++            const auto glaunch = [&](auto kernel) {
++                ggml_cuda_kernel_launch(kernel, gparams,
++                    vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
++                    stride_channel_x, stride_channel_y, stride_channel_dst, ncols_dst, init_fastdiv_values(nchannels_dst), ids_stride);
++            };
++            const auto gpick_cols = [&](auto fusion_tag, auto rpw_tag) {
++                constexpr bool fused = decltype(fusion_tag)::value;
++                constexpr int  r     = decltype(rpw_tag)::value;
++                // more pairs of one expert than max_cols are done in chunks
++                if (ncols_dst <= 2) {
++                    glaunch(ggml_cuda_mmvq_group_kernel<type, fused, r, 2>);
++                } else if (ncols_dst == 3) {
++                    glaunch(ggml_cuda_mmvq_group_kernel<type, fused, r, 3>);
++                } else {
++                    glaunch(ggml_cuda_mmvq_group_kernel<type, fused, r, 4>);
++                }
++            };
++            const auto gpick = [&](auto fusion_tag) {
++                switch (rpw) {
++                    case 1:  gpick_cols(fusion_tag, std::integral_constant<int, 1>{}); break;
++                    case 4:  gpick_cols(fusion_tag, std::integral_constant<int, 4>{}); break;
++                    default: gpick_cols(fusion_tag, std::integral_constant<int, 2>{}); break;
++                }
++            };
++            if (ggml_cuda_mmvq_has_fusion(fusion)) {
++                gpick(std::true_type{});
++            } else {
++                gpick(std::false_type{});
++            }
++            return;
++        }
++    }
++
+     if (has_ids && ncols_dst > 1) {
+         // Multi-token MUL_MAT_ID path - dedicated MoE kernel
+         ggml_cuda_mmvq_moe_launch<type>(
+@@ -751,6 +1307,36 @@ static void ggml_cuda_mmvq_switch_ncols_dst(
+             sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
+     };
+ 
++    if constexpr (ggml_cuda_mmvq_warp_type(type) && ggml_cuda_mmvq_has_config(type, 1, GGML_CUDA_MMVQ_K_SMALL)) {
++        const int rpw = ggml_cuda_mmvq_warp_rows();
++        if (ncols_dst == 1 && k_mode == GGML_CUDA_MMVQ_K_SMALL && rpw > 0 && ggml_cuda_mmvq_warp_supported(fusion, warp_size)) {
++            const int rows_per_block = ggml_cuda_mmvq_warp_nwarps*rpw;
++            const dim3 wblock_nums((nrows_x + rows_per_block - 1) / rows_per_block, nchannels_dst, nsamples_dst);
++            const dim3 wblock_dims(32, ggml_cuda_mmvq_warp_nwarps);
++            const ggml_cuda_kernel_launch_params wparams(wblock_nums, wblock_dims, 0, stream);
++            const auto wlaunch = [&](auto kernel) {
++                ggml_cuda_kernel_launch(kernel, wparams,
++                    vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
++                    channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
++                    sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst);
++            };
++            const auto wpick = [&](auto fusion_tag) {
++                constexpr bool fused = decltype(fusion_tag)::value;
++                switch (rpw) {
++                    case 1:  wlaunch(ggml_cuda_mmvq_warp_kernel<type, fused, 1>); break;
++                    case 2:  wlaunch(ggml_cuda_mmvq_warp_kernel<type, fused, 2>); break;
++                    default: wlaunch(ggml_cuda_mmvq_warp_kernel<type, fused, 4>); break;
++                }
++            };
++            if (has_fusion) {
++                wpick(std::true_type{});
++            } else {
++                wpick(std::false_type{});
++            }
++            return;
++        }
++    }
++
+     if (ncols_dst == 1) {
+         const auto launch_single = [&](auto fusion_tag) {
+             constexpr bool fused = decltype(fusion_tag)::value;
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index eaaa29f..13562dc 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2707,6 +2707,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
+         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
+ 
++    // the copy of the predicted experts of a later layer runs while the experts of this layer are computed
++    if (moe_cache != nullptr && moe_prefetch_ids != nullptr && cache.slots != nullptr) {
++        moe_cache->build_prefetch(*this, { moe_prefetch_il, moe_prefetch_exps[0], moe_prefetch_exps[1], moe_prefetch_exps[2], nullptr, false, false }, moe_prefetch_ids);
++    }
++    moe_prefetch_ids = nullptr;
++
+     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+ 
+     if (weight_before_ffn) {
+@@ -2865,7 +2871,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+             cur = amax_src1.res;
+         }
+ 
+-        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached, il); // [n_embd, n_expert_used, n_tokens]
++        // the second pass of down follows the copy of down, up and gate did not wait for it
++        ggml_tensor * mm_ids_down = mm_ids != nullptr && mm_ids == cache.slots_miss && cache.slots_miss_down != nullptr ? cache.slots_miss_down : mm_ids;
++        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids_down, cached, il); // [n_embd, n_expert_used, n_tokens]
+         cb(experts, "ffn_moe_down", il);
+ 
+         if (amax_src1.scale_s) {
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index bc55502..801b852 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1190,6 +1190,11 @@ struct llm_graph_context {
+ 
+     const llama_hadamard * hdmd;
+ 
++    // predicted experts of a later layer, copied into the MoE cache right after the lookup of the next build_moe_ffn
++    mutable int32_t       moe_prefetch_il  = -1;
++    mutable ggml_tensor * moe_prefetch_ids = nullptr;
++    mutable ggml_tensor * moe_prefetch_exps[3] = {}; // up, gate, down
++
+     ggml_tensor * layer_inp_dev;
+     ggml_tensor * layer_inp_src;
+     ggml_tensor * h_nextn_dev;
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 70dc349..be0ebca 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -2249,11 +2249,12 @@ struct llama_moe_cache::impl {
+ 
+     // the device copies the experts that build_assign found missing from the host memory of w to the cached experts of w
+     // the result is assign, in place: a matmul that takes its slots from the result follows the copy
+-    ggml_tensor * build_fill(ggml_context * ctx, const ggml_tensor * w, ggml_tensor * cached, ggml_tensor * assign) const {
++    ggml_tensor * build_fill(ggml_context * ctx, const ggml_tensor * w, ggml_tensor * cached, ggml_tensor * assign, bool prefetch = false) const {
+         ggml_tensor * res = ggml_custom_inplace(ctx, assign, &cached, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+         const int64_t addr = (intptr_t) w->data;
+         memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
+         res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2; // the experts are the rows
++        res->op_params[GGML_INTERNAL_OP_PARAMS + 3] = prefetch ? 1 : 0;
+         return res;
+     }
+ 
+@@ -3425,6 +3426,48 @@ void llama_moe_cache::set_matmul_backend(const llm_graph_context & g, ggml_tenso
+     ggml_backend_sched_set_tensor_backend(g.sched, mm, backend);
+ }
+ 
++ggml_tensor * llama_moe_cache::build_prefetch(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * pred_ids) const {
++    const int32_t il = layer.il;
++    ggml_context * ctx0 = g.ctx0;
++    if (il < 0 || il >= (int32_t) pimpl->layers.size() || layer.weight_before_ffn || layer.biases || !g.loras->empty()) {
++        return nullptr;
++    }
++    const int32_t ig = pimpl->layers[il].ig;
++    if (ig < 0 || !pimpl->lookup_in_graph(g, ig) || pred_ids->ne[1] != g.ubatch.n_tokens) {
++        return nullptr;
++    }
++    for (const ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
++        if (w != nullptr && (pimpl->get_experts(w, il) == nullptr || (g.hdmd != nullptr && g.hdmd->rot.count(w) > 0))) {
++            return nullptr;
++        }
++    }
++
++    ggml_tensor * ids = ggml_is_contiguous(pred_ids) ? pred_ids : ggml_cont(ctx0, pred_ids);
++    const int32_t key_il = pimpl->layers[il].phys_il >= 0 ? pimpl->layers[il].phys_il : il;
++
++    // no book: the experts count as used when the lookup of the layer finds them
++    ggml_tensor * assign = pimpl->build_assign(ctx0, pimpl->groups[ig], key_il, ids, false);
++    if (!ggml_backend_supports_op(pimpl->backend(il), assign)) {
++        return nullptr;
++    }
++    ggml_backend_sched_set_tensor_backend(g.sched, assign, pimpl->backend(il));
++    g.cb(assign, "ffn_moe_prefetch_slots", il);
++
++    ggml_tensor * filled = assign;
++    for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
++        if (w == nullptr) {
++            continue;
++        }
++        filled = pimpl->build_fill(ctx0, w, pimpl->get_experts(w, il), filled, true);
++        ggml_backend_sched_set_tensor_backend(g.sched, filled, pimpl->backend(il));
++    }
++    // no node reads the result: as an output its list is not reused while the copies on the side stream read it
++    ggml_set_output(assign);
++    ggml_set_output(filled);
++    ggml_build_forward_expand(g.gf, filled);
++    return filled;
++}
++
+ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
+     const int32_t il = layer.il;
+     ggml_context * ctx0 = g.ctx0;
+@@ -3504,13 +3547,22 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+ 
+         // the copies, each passes the lookup on: a matmul that takes its slots from the last one follows them all
+         ggml_tensor * filled = assign;
++        ggml_tensor * filled_up_gate = nullptr; // the list after the copies of up and gate, before the copy of down
+         for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
+             if (w == nullptr) {
+                 continue;
+             }
++            if (w == layer.down_exps && filled != assign) {
++                filled_up_gate = filled;
++            }
+             filled = pimpl->build_fill(ctx0, w, pimpl->get_experts(w, il), filled);
+             ggml_backend_sched_set_tensor_backend(g.sched, filled, pimpl->backend(il));
+         }
++        // GOLDI_FILL_SPLIT=0: the second pass of up and gate also waits for the copy of down (default 1)
++        static const bool fill_split = !std::getenv("GOLDI_FILL_SPLIT") || std::atoi(std::getenv("GOLDI_FILL_SPLIT")) != 0;
++        if (!fill_split || layer.gate_up_exps != nullptr) {
++            filled_up_gate = nullptr;
++        }
+ 
+         // add the copies now, so that the matmuls of the experts follow each other in the graph as they do with a slot map
+         ggml_build_forward_expand(g.gf, filled);
+@@ -3532,7 +3584,10 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+         res.il    = il;
+         res.slots = two_pass ? plane(assign, 2) : plane(filled, 0);
+         if (two_pass) {
+-            res.slots_miss = plane(filled, 3);
++            res.slots_miss = plane(filled_up_gate != nullptr ? filled_up_gate : filled, 3);
++            if (filled_up_gate != nullptr) {
++                res.slots_miss_down = plane(filled, 3);
++            }
+         }
+         if (share) {
+             res.host_ids = plane(assign, 4);
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index ad2ac38..6eac42f 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -31,6 +31,8 @@ struct llama_moe_cache_lookup {
+     // two passes: slots has -1 for the experts that are copied to the cache within the graph, slots_miss has their slots and -1 for the others
+     // the first pass reads the cache while the experts are copied, the second pass follows the copies
+     ggml_tensor * slots_miss = nullptr;
++    // the same slots as slots_miss, but after the copy of the down experts: the second pass of up and gate follows only their own copies
++    ggml_tensor * slots_miss_down = nullptr;
+ 
+     // [n_expert_used, n_tokens] misses of a lookup within the graph that the cache computes from the host experts while the graph runs,
+     // -1 for the other experts, or nullptr
+@@ -80,6 +82,11 @@ public:
+     //    returns no slots if the layer does not read its experts from the cache for this ubatch
+     llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
+ 
++    // the copy of predicted experts of a layer into the cache, ahead of its lookup: pred_ids I32 [n_pred, n_tokens]
++    // nullptr if the layer does not look up its experts within the graph for this ubatch
++    // the result has no users: it is added to the graph, and the copy of the next lookup waits for it
++    ggml_tensor * build_prefetch(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * pred_ids) const;
++
+     // 2. the experts of a layer with slots, from the cache and from the host experts: [n_embd, n_expert_used, n_tokens]
+     // calls build synchronously; does not retain user_data
+     ggml_tensor * build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
+diff --git a/src/models/eagle3.cpp b/src/models/eagle3.cpp
+index cecc04e..5e91baa 100644
+--- a/src/models/eagle3.cpp
++++ b/src/models/eagle3.cpp
+@@ -193,6 +193,8 @@ llama_model_eagle3::graph<false>::graph(const llm_graph_params & params) : llm_g
+ 
+     auto * inp_attn = build_attn_inp_kv();
+ 
++    ggml_tensor * inp_out_ids = build_inp_out_ids();
++
+     const float kq_scale = 1.0f/sqrtf(float(n_embd_head));
+ 
+     // Single decoder layer (il = 0)
+@@ -245,6 +247,12 @@ llama_model_eagle3::graph<false>::graph(const llm_graph_params & params) : llm_g
+                 model.layers[il].wo, NULL,
+                 Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+ 
++        // rows without output only write KV: skip the FFN and the head for them
++        if (inp_out_ids) {
++            cur   = ggml_get_rows(ctx0, cur,   inp_out_ids);
++            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
++        }
++
+         // Add residual and update it
+         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
+         cb(ffn_inp, "ffn_inp", il);
+diff --git a/src/models/qwen3moe.cpp b/src/models/qwen3moe.cpp
+index 53e2304..c868ee4 100644
+--- a/src/models/qwen3moe.cpp
++++ b/src/models/qwen3moe.cpp
+@@ -1,5 +1,8 @@
+ #include "models.h"
+ 
++#include <cstdlib>
++#include <string>
++
+ void llama_model_qwen3moe::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all, false);
+     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+@@ -125,6 +128,22 @@ llama_model_qwen3moe::graph::graph(const llm_graph_params & params) : llm_graph_
+                 LLM_NORM_RMS, il);
+         cb(cur, "ffn_norm", il);
+ 
++        // GOLDI_PREFETCH=n: the router of the next layer on this hidden state predicts its top n experts, which the MoE cache copies ahead
++        // GOLDI_PREFETCH_SRC=inp: predict from the input of this layer instead of the state after its attention
++        static const int  pf_n   = std::getenv("GOLDI_PREFETCH") ? std::atoi(std::getenv("GOLDI_PREFETCH")) : 0;
++        static const bool pf_inp = std::getenv("GOLDI_PREFETCH_SRC") && std::string(std::getenv("GOLDI_PREFETCH_SRC")) == "inp";
++        if (pf_n > 0 && moe_cache != nullptr && il + 1 < n_layer && n_tokens <= 8) {
++            const auto & nl = model.layers[il + 1];
++            ggml_tensor * xn = build_norm(pf_inp ? inpSA : ffn_inp, nl.ffn_norm, NULL, LLM_NORM_RMS, il);
++            ggml_tensor * lg = build_lora_mm(nl.ffn_gate_inp, xn);
++            moe_prefetch_ids = ggml_argsort_top_k(ctx0, lg, std::min<int>(pf_n, (int) n_expert));
++            cb(moe_prefetch_ids, "ffn_moe_prefetch_ids", il);
++            moe_prefetch_il      = il + 1;
++            moe_prefetch_exps[0] = nl.ffn_up_exps;
++            moe_prefetch_exps[1] = nl.ffn_gate_exps;
++            moe_prefetch_exps[2] = nl.ffn_down_exps;
++        }
++
+         ggml_tensor * moe_out =
+             build_moe_ffn(cur,
+                     model.layers[il].ffn_gate_inp,
+diff --git a/tests/test-backend-ops/fusion.cpp b/tests/test-backend-ops/fusion.cpp
+index cc11531..07cd608 100644
+--- a/tests/test-backend-ops/fusion.cpp
++++ b/tests/test-backend-ops/fusion.cpp
+@@ -4310,6 +4310,12 @@ struct test_l2_norm_batch : public test_case {
+ 
+ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
+ 
++    // Qwen3-30B-A3B gate/up experts with SwiGLU at decode
++    for (ggml_type type_a : {GGML_TYPE_Q3_K, GGML_TYPE_Q4_K}) {
++        test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 128, 8, false, 768, 1, 2048, 1, false));
++        test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 128, 8, false, 768, 1, 2048, 1, false, true));
++    }
++
+     // fused relu + sqr (squared ReLU)
+     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+         test_cases.emplace_back(new test_relu_sqr(type, { 128, 2, 2, 2 }));
+@@ -5276,6 +5282,12 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+ 
+ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
+ 
++    // Qwen3-30B-A3B gate/up experts with SwiGLU at decode
++    for (ggml_type type_a : {GGML_TYPE_Q3_K, GGML_TYPE_Q4_K}) {
++        test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 128, 8, false, 768, 1, 2048, 1, false));
++        test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 128, 8, false, 768, 1, 2048, 1, false, true));
++    }
++
+     // RMS_NORM and fused variants at decode and prefill shapes
+     for (int64_t n_tokens : {1, 512}) {
+         test_cases.emplace_back(new test_rms_norm_mul_rope({4096, n_tokens, 1, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_NORMAL, true, false));
+diff --git a/tests/test-backend-ops/gemm.cpp b/tests/test-backend-ops/gemm.cpp
+index 1c30443..f08e8b5 100644
+--- a/tests/test-backend-ops/gemm.cpp
++++ b/tests/test-backend-ops/gemm.cpp
+@@ -1057,6 +1057,25 @@ static const ggml_type other_types[] = {
+ #endif
+ 
+ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
++
++    // Qwen3-30B-A3B expert shapes at decode: down (k = 768) and gate/up (k = 2048), 128 experts, top-8, 1 token
++    for (ggml_type type_a : {GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
++        for (bool skip : {false, true}) {
++            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2048, 1, 768, 0, false, skip));
++            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 768, 1, 2048, 0, false, skip));
++            for (int n : {2, 3, 4}) {
++                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2048, n, 768, 0, false, skip));
++                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 768, n, 2048, 0, false, skip));
++            }
++            // 16 experts: the tokens share experts, as in a speculative verify batch
++            for (int n : {2, 3, 4, 8}) {
++                for (bool bc : {false, true}) {
++                    test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 8, bc, 2048, n, 768, 0, false, skip));
++                    test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 8, bc, 768, n, 2048, 0, false, skip));
++                }
++            }
++        }
++    }
+     // tiny inner dimension, e.g. NemoChonk hyper-connection read [3,1], mix [3,3], write [1,3]
+     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+         for (int64_t k : {1, 2, 3, 5, 8}) {
+@@ -2068,6 +2087,12 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+             test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 28, 10, false, 1024, n, 256));
+         }
+     }
++    for (ggml_type ta : {GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q4_0}) {
++        for (int n : {2, 3, 8}) {
++            test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 28, 10, false, 1024, n, 256));
++            test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 28, 10, true, 1024, n, 512));
++        }
++    }
+ 
+     for (ggml_type ta : {GGML_TYPE_F16, GGML_TYPE_Q4_0}) {
+         test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 1025, 10, false, 64, 33, 256, 0, true));
+@@ -2255,6 +2280,25 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+ #endif
+ 
+ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
++
++    // Qwen3-30B-A3B expert shapes at decode: down (k = 768) and gate/up (k = 2048), 128 experts, top-8, 1 token
++    for (ggml_type type_a : {GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
++        for (bool skip : {false, true}) {
++            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2048, 1, 768, 0, false, skip));
++            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 768, 1, 2048, 0, false, skip));
++            for (int n : {2, 3, 4}) {
++                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2048, n, 768, 0, false, skip));
++                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 768, n, 2048, 0, false, skip));
++            }
++            // 16 experts: the tokens share experts, as in a speculative verify batch
++            for (int n : {2, 3, 4, 8}) {
++                for (bool bc : {false, true}) {
++                    test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 8, bc, 2048, n, 768, 0, false, skip));
++                    test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 8, bc, 768, n, 2048, 0, false, skip));
++                }
++            }
++        }
++    }
+     // NemoChonk hyper-connection shapes: n = n_embd (3072) x n_tokens (1 = decode, 512 = one prefill ubatch)
+     for (int64_t n : {3072, 3072*512}) {
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 1, n, 3, {1, 1}, {1, 1})); // read
+diff --git a/tools/CMakeLists.txt b/tools/CMakeLists.txt
+index 57d53df..a56b2f6 100644
+--- a/tools/CMakeLists.txt
++++ b/tools/CMakeLists.txt
+@@ -46,4 +46,5 @@ else()
+         add_subdirectory(tuning)
+     endif()
+     add_subdirectory(results)
++    add_subdirectory(goldi-dump)
+ endif()
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 23e79c0..5096f57 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1,4 +1,5 @@
+ #include "server-context.h"
++#include "goldi-timing.h"
+ #include <atomic>
+ #include <thread>
+ #include "base64.hpp"
+@@ -4277,9 +4278,11 @@ private:
+ 
+         // generate the actual drafts (if any)
+         if (!drafting.empty()) {
++            goldi_timing::get().lap(0, "other");
+             queue_tasks.yield_to_queue([&]() {
+                 common_speculative_draft(spec.get());
+             });
++            goldi_timing::get().lap(1, "draft");
+         }
+ 
+         // make checkpoints if needed
+@@ -5145,9 +5148,12 @@ private:
+         // note: the sync is done here too, so that the wait is also covered by the yield
+         int ret = 0;
+         queue_tasks.yield_to_queue([&]() {
++            goldi_timing::get().lap(2, "prep");
+             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
++            goldi_timing::get().lap(3, "tgt_launch");
+             if (ret == 0 && has_output) {
+                 llama_synchronize(ctx_tgt);
++                goldi_timing::get().lap(4, "tgt_sync");
+             }
+         });
+ 
+@@ -5224,6 +5230,7 @@ private:
+             queue_tasks.yield_to_queue([&]() {
+                 ok = common_speculative_process(spec.get(), batch.view);
+             });
++            goldi_timing::get().lap(5, "spec_proc");
+ 
+             if (!ok) {
+                 SRV_ERR("%s", "failed to process speculative batch\n");
+@@ -5398,7 +5405,9 @@ private:
+ 
+             // verify and try to accept the draft
+             {
++                goldi_timing::get().lap(6, "post_pre");
+                 common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
++                goldi_timing::get().lap(7, "smpl_clone");
+ 
+                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
+                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
+@@ -5420,6 +5429,7 @@ private:
+                 } else {
+                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                 }
++                goldi_timing::get().lap(8, "accept");
+ 
+                 GGML_ASSERT(accepted.size() >= 1);
+ 
+@@ -5524,6 +5534,10 @@ private:
+             }
+ 
+             slot.print_timings_tg();
++            goldi_timing::get().lap(9, "post_rest");
++            if (goldi_timing::get().on) {
++                goldi_timing::get().step();
++            }
+ 
+             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
+         });
+diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
+index 1275b8b..9304002 100644
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -4,6 +4,7 @@
+ #include "log.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <chrono>
+ #include <iterator>
+ #include <thread>
+@@ -223,6 +224,13 @@ void server_queue::worker_stop() {
+ void server_queue::yield_to_queue(std::function<void()> && work) {
+     GGML_ASSERT(worker.thread.joinable() && "yield_to_queue() requires start_loop() to be running");
+ 
++    // env GOLDI_NO_YIELD=1: run the work at once; new tasks wait until it is done (saves two thread wake-ups)
++    static const bool no_yield = [] { const char * e = getenv("GOLDI_NO_YIELD"); return e && atoi(e) != 0; }();
++    if (no_yield) {
++        work();
++        return;
++    }
++
+     QUE_DBG("%s", "yielding to queue\n");
+ 
+     {
+diff --git a/common/goldi-timing.h b/common/goldi-timing.h
+new file mode 100644
+index 0000000..e841a2f
+--- /dev/null
++++ b/common/goldi-timing.h
+@@ -0,0 +1,81 @@
++#pragma once
++
++// wall-clock time per named phase, env GOLDI_TIMING=1; prints the mean per step every 256 steps
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++
++struct goldi_timing {
++    static constexpr int n_max = 16;
++    const char * names[n_max] = {};
++    double       sum_us[n_max] = {};
++    int          cnt[n_max] = {};
++    int          n_steps = 0;
++    bool         on = false;
++
++    static goldi_timing & get() {
++        static goldi_timing t = [] {
++            goldi_timing r;
++            const char * e = getenv("GOLDI_TIMING");
++            r.on = e && atoi(e) != 0;
++            return r;
++        }();
++        return t;
++    }
++
++    static double now_us() {
++        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
++    }
++
++    double t_last = 0.0;
++
++    // time since the previous lap goes to phase id
++    void lap(int id, const char * name) {
++        if (!on) {
++            return;
++        }
++        const double t = now_us();
++        if (t_last > 0.0) {
++            add(id, name, t - t_last);
++        }
++        t_last = t;
++    }
++
++    void add(int id, const char * name, double us) {
++        names[id] = name;
++        sum_us[id] += us;
++        cnt[id]++;
++    }
++
++    void step() {
++        if (++n_steps < 256) {
++            return;
++        }
++        double total = 0.0;
++        for (int i = 0; i < 10; ++i) { // ids 10+ are nested scopes
++            total += sum_us[i];
++        }
++        fprintf(stderr, "goldi_timing: mean us / count:");
++        for (int i = 0; i < n_max; ++i) {
++            if (names[i]) {
++                fprintf(stderr, " %s=%.0f/%d", names[i], cnt[i] ? sum_us[i]/cnt[i] : 0.0, cnt[i]);
++            }
++            sum_us[i] = 0.0;
++            cnt[i] = 0;
++        }
++        fprintf(stderr, " sum=%.0f\n", total/n_steps);
++        n_steps = 0;
++    }
++};
++
++// scope timer: adds the time of the enclosing scope to phase id
++struct goldi_scope {
++    int id; const char * name; double t0;
++    goldi_scope(int id, const char * name) : id(id), name(name), t0(goldi_timing::get().on ? goldi_timing::now_us() : 0.0) {}
++    ~goldi_scope() {
++        auto & t = goldi_timing::get();
++        if (t.on) {
++            t.add(id, name, goldi_timing::now_us() - t0);
++        }
++    }
++};
+diff --git a/tools/goldi-dump/CMakeLists.txt b/tools/goldi-dump/CMakeLists.txt
+new file mode 100644
+index 0000000..d4fc50d
+--- /dev/null
++++ b/tools/goldi-dump/CMakeLists.txt
+@@ -0,0 +1,5 @@
++set(TARGET llama-goldi-dump)
++add_executable(${TARGET} goldi-dump.cpp)
++install(TARGETS ${TARGET} RUNTIME)
++target_link_libraries(${TARGET} PRIVATE llama-common llama ggml ${CMAKE_THREAD_LIBS_INIT})
++target_compile_features(${TARGET} PRIVATE cxx_std_17)
+diff --git a/tools/goldi-dump/goldi-dump.cpp b/tools/goldi-dump/goldi-dump.cpp
+new file mode 100644
+index 0000000..42e6fd8
+--- /dev/null
++++ b/tools/goldi-dump/goldi-dump.cpp
+@@ -0,0 +1,240 @@
++// goldi-dump: run the Goldilocks Trailer over token sequences and dump what the Leader trains on.
++//
++// For every position: the inputs of the target layers (EAGLE-3 features, fp16) and the Trailer's greedy next token.
++// Input  (GOLDI_IN):  "GDT1", u32 n_seq, then per seq: u32 id, u32 n_tok, u32 resp_start, i32 tokens[n_tok]
++// Output (GOLDI_OUT): "GDF1", u32 n_layers, u32 n_embd, i32 layers[n_layers], then per seq:
++//                     u32 id, u32 n_tok, u32 resp_start, i32 tokens[n_tok], i32 argmax[n_tok],
++//                     f16 feats[n_tok][n_layers * n_embd]   (per token: layer 0 | layer 1 | layer 2)
++// GOLDI_LAYERS: comma-separated layer ids (default 2,24,45, the EAGLE-3 head's target_layers)
++// GOLDI_ROUTES (optional): "GDR1", u32 n_layer, u32 n_used, then per seq: u32 id, u32 n_tok, i32 ids[n_layer][n_tok][n_used]
++//                           the experts that each layer selects (ffn_moe_topk), read with an eval callback
++// Model, context and MoE cache flags are the usual llama.cpp flags. Use -b = -ub (e.g. 512).
++
++#include "arg.h"
++#include "common.h"
++#include "log.h"
++#include "llama.h"
++#include "ggml.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++#include <chrono>
++
++static std::vector<int> parse_layers(const char * s) {
++    std::vector<int> out;
++    std::string cur;
++    for (const char * p = s; ; ++p) {
++        if (*p == ',' || *p == '\0') {
++            if (!cur.empty()) { out.push_back(std::atoi(cur.c_str())); cur.clear(); }
++            if (*p == '\0') break;
++        } else {
++            cur.push_back(*p);
++        }
++    }
++    return out;
++}
++
++template <typename T> static bool rd(FILE * f, T & v) { return fread(&v, sizeof(T), 1, f) == 1; }
++// the selected experts of each layer for the current ubatch, filled by the eval callback
++struct route_cap {
++    std::vector<std::vector<int32_t>> ids; // [layer][token * n_used]
++    int n_used = 0;
++};
++
++static bool route_cb(struct ggml_tensor * t, bool ask, void * user) {
++    if (strncmp(t->name, "ffn_moe_topk-", 13) != 0) {
++        return false;
++    }
++    if (ask) {
++        return true;
++    }
++    auto * rc = (route_cap *) user;
++    const int il = std::atoi(t->name + 13);
++    if (il < 0 || il >= (int) rc->ids.size() || t->type != GGML_TYPE_I32) {
++        return true;
++    }
++    rc->n_used = (int) t->ne[0];
++    auto & v = rc->ids[il];
++    v.resize((size_t) t->ne[0] * t->ne[1]);
++    for (int64_t j = 0; j < t->ne[1]; ++j) {
++        ggml_backend_tensor_get(t, v.data() + j * t->ne[0], j * t->nb[1], t->ne[0] * sizeof(int32_t));
++    }
++    return true;
++}
++
++template <typename T> static void wr(FILE * f, const T & v) { fwrite(&v, sizeof(T), 1, f); }
++
++int main(int argc, char ** argv) {
++    common_params params;
++    if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) {
++        return 1;
++    }
++    common_init();
++
++    const char * in_path  = std::getenv("GOLDI_IN");
++    const char * out_path = std::getenv("GOLDI_OUT");
++    const char * lay_str  = std::getenv("GOLDI_LAYERS");
++    if (!in_path || !out_path) {
++        LOG_ERR("set GOLDI_IN and GOLDI_OUT\n");
++        return 1;
++    }
++    const std::vector<int> layers = parse_layers(lay_str ? lay_str : "2,24,45");
++
++    const char * routes_path = std::getenv("GOLDI_ROUTES");
++    route_cap rc;
++    if (routes_path) {
++        rc.ids.resize(256);
++        params.cb_eval = route_cb;
++        params.cb_eval_user_data = &rc;
++    }
++
++    llama_backend_init();
++    llama_numa_init(params.numa);
++
++    auto init = common_init_from_params(params);
++    llama_model   * model = init->model();
++    llama_context * ctx   = init->context();
++    if (!model || !ctx) {
++        LOG_ERR("failed to load the model\n");
++        return 1;
++    }
++
++    const int n_embd  = llama_model_n_embd(model);
++    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
++    const int n_batch = (int) llama_n_batch(ctx);
++    const int n_ctx   = (int) llama_n_ctx(ctx);
++
++    for (int l : layers) {
++        llama_set_embeddings_layer_inp(ctx, (uint32_t) l, true);
++    }
++
++    FILE * fi = fopen(in_path, "rb");
++    FILE * fo = fopen(out_path, "wb");
++    if (!fi || !fo) {
++        LOG_ERR("cannot open %s or %s\n", in_path, out_path);
++        return 1;
++    }
++    char magic[4];
++    uint32_t n_seq = 0;
++    if (fread(magic, 1, 4, fi) != 4 || memcmp(magic, "GDT1", 4) != 0 || !rd(fi, n_seq)) {
++        LOG_ERR("bad input file\n");
++        return 1;
++    }
++    const int n_layer = llama_model_n_layer(model);
++    FILE * fr = routes_path ? fopen(routes_path, "wb") : nullptr;
++    if (routes_path && !fr) {
++        LOG_ERR("cannot open %s\n", routes_path);
++        return 1;
++    }
++    std::vector<int32_t> routes;
++    bool routes_hdr = false;
++    fwrite("GDF1", 1, 4, fo);
++    wr(fo, (uint32_t) layers.size());
++    wr(fo, (uint32_t) n_embd);
++    for (int l : layers) wr(fo, (int32_t) l);
++
++    common_batch batch(ctx);
++    std::vector<ggml_fp16_t> feats;
++    std::vector<int32_t> argmax;
++    size_t tok_total = 0;
++    const auto t0 = std::chrono::steady_clock::now();
++
++    for (uint32_t s = 0; s < n_seq; ++s) {
++        uint32_t id = 0, n_tok = 0, resp_start = 0;
++        if (!rd(fi, id) || !rd(fi, n_tok) || !rd(fi, resp_start)) {
++            LOG_ERR("truncated input at seq %u\n", s);
++            return 1;
++        }
++        std::vector<int32_t> toks(n_tok);
++        if (fread(toks.data(), sizeof(int32_t), n_tok, fi) != n_tok) {
++            LOG_ERR("truncated tokens at seq %u\n", s);
++            return 1;
++        }
++        if ((int) n_tok > n_ctx) {
++            LOG_WRN("seq %u: %u tokens > n_ctx %d, cut\n", id, n_tok, n_ctx);
++            n_tok = (uint32_t) n_ctx;
++            toks.resize(n_tok);
++        }
++
++        llama_memory_clear(llama_get_memory(ctx), true);
++        feats.assign((size_t) n_tok * layers.size() * n_embd, 0);
++        argmax.assign(n_tok, -1);
++        routes.clear();
++
++        for (uint32_t off = 0; off < n_tok; off += (uint32_t) n_batch) {
++            const int n_chunk = (int) std::min<uint32_t>((uint32_t) n_batch, n_tok - off);
++            batch.clear();
++            for (int j = 0; j < n_chunk; ++j) {
++                batch.add(toks[off + j], (llama_pos) (off + j), 0, true);
++            }
++            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
++                LOG_ERR("decode failed at seq %u offset %u\n", id, off);
++                return 1;
++            }
++            for (size_t k = 0; k < layers.size(); ++k) {
++                const float * src = llama_get_embeddings_layer_inp(ctx, (uint32_t) layers[k]);
++                if (!src) {
++                    LOG_ERR("layer %d input not extracted\n", layers[k]);
++                    return 1;
++                }
++                for (int j = 0; j < n_chunk; ++j) {
++                    ggml_fp32_to_fp16_row(src + (size_t) j * n_embd,
++                        feats.data() + ((size_t) (off + j) * layers.size() + k) * n_embd, n_embd);
++                }
++            }
++            if (fr) {
++                if (!routes_hdr) {
++                    fwrite("GDR1", 1, 4, fr); wr(fr, (uint32_t) n_layer); wr(fr, (uint32_t) rc.n_used);
++                    routes_hdr = true;
++                    routes.reserve((size_t) n_layer * n_tok * rc.n_used);
++                }
++                if (routes.empty()) {
++                    routes.assign((size_t) n_layer * n_tok * rc.n_used, -1);
++                }
++                for (int il = 0; il < n_layer; ++il) {
++                    const auto & v = rc.ids[il];
++                    if (v.size() != (size_t) n_chunk * rc.n_used) {
++                        continue;
++                    }
++                    std::copy(v.begin(), v.end(), routes.begin() + ((size_t) il * n_tok + off) * rc.n_used);
++                }
++            }
++            for (int j = 0; j < n_chunk; ++j) {
++                const float * lg = llama_get_logits_ith(ctx, j);
++                int best = 0;
++                float bv = lg[0];
++                for (int v = 1; v < n_vocab; ++v) {
++                    if (lg[v] > bv) { bv = lg[v]; best = v; }
++                }
++                argmax[off + j] = best;
++            }
++        }
++
++        wr(fo, id); wr(fo, n_tok); wr(fo, resp_start);
++        fwrite(toks.data(),   sizeof(int32_t),     n_tok, fo);
++        fwrite(argmax.data(), sizeof(int32_t),     n_tok, fo);
++        fwrite(feats.data(),  sizeof(ggml_fp16_t), feats.size(), fo);
++        if (fr) {
++            wr(fr, id); wr(fr, n_tok);
++            fwrite(routes.data(), sizeof(int32_t), routes.size(), fr);
++        }
++
++        // greedy-generated tokens should match the Trailer's own argmax (a check of the features too)
++        uint32_t match = 0, n_resp = 0;
++        for (uint32_t j = resp_start; j + 1 < n_tok; ++j) { n_resp++; match += argmax[j] == toks[j + 1]; }
++        tok_total += n_tok;
++        const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++        LOG_INF("seq %u/%u id %u: %u tokens, response argmax==next %.3f, %.0f tok/s\n",
++                s + 1, n_seq, id, n_tok, n_resp ? (double) match / n_resp : 0.0, tok_total / el);
++    }
++    fclose(fi);
++    fclose(fo);
++    if (fr) {
++        fclose(fr);
++    }
++    llama_backend_free();
++    return 0;
++}

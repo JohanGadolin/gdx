@@ -1,0 +1,6 @@
+# bench/evals/run_evals.py (IFEval checker in bench/evals/ifeval)
+absl-py
+langdetect
+nltk
+immutabledict
+# IFEval also needs NLTK tokenizer data once: python -m nltk.downloader punkt punkt_tab

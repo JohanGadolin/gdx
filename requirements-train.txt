@@ -1,0 +1,7 @@
+# Leader training only: data/make_tokens.py, leader/train_eagle3.py (CUDA build of PyTorch)
+torch
+safetensors
+transformers
+pyarrow
+numpy
+gguf

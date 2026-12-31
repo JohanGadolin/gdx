@@ -1,0 +1,41 @@
+# model files and launcher state
+models/
+models/.gdx_meta.json
+gdx_tuned.json
+*.gguf
+*.safetensors
+
+# patched llama.cpp checkout and builds (tools/setup_llama.*)
+llama.cpp/
+build/
+build-*/
+cmake-build-*/
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.egg-info/
+
+# bench and chat outputs
+bench/*.log
+bench/serve_results.jsonl
+bench/multiuser_results.jsonl
+bench/evals/data/
+bench/evals/results/*.log
+chat/results/
+chat/notes.json
+
+# Leader training data and outputs
+data/gen/
+data/raw/
+data/*.jsonl
+*.bin
+leader/out*/
+leader/cache/
+
+# profiler output
+*.nsys-rep
+*.ncu-rep
+*.sqlite

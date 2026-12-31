@@ -1,0 +1,20 @@
+GDX (Goldilox)
+Copyright 2026 The GDX authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party components:
+
+- patches/llama.cpp-gdx.patch modifies llama.cpp
+  (https://github.com/ggml-org/llama.cpp), Copyright (c) 2023-2026 The ggml authors,
+  MIT License. The MIT notice must be kept in copies of llama.cpp.
+  docs/moe-cache.md and docs/speculative.md are copied from llama.cpp (MIT).
+
+- bench/evals/ifeval/ contains the IFEval checker from google-research
+  (https://github.com/google-research/google-research), Copyright The Google Research Authors,
+  Apache License 2.0 (see bench/evals/ifeval/LICENSE).
+
+Models are not included. gdx download (tools/get_models.py) downloads them from their own
+repositories, under their own licenses: Qwen3-30B-A3B GGUF (unsloth, Apache-2.0) and the GDX Leader
+(gpuslayer/GDX-Leader-Qwen3-30B-A3B, Apache-2.0, fine-tuned from AngelSlim/Qwen3-a3B_eagle3,
+Copyright (C) 2025 Tencent, Apache-2.0).
