@@ -9,6 +9,7 @@ Commands (.\\gdx on Windows, ./gdx on Linux, or `pip install -e .` for `gdx` on 
   gdx tune                   ~10-15 min: find the best cache size and draft count, save gdx_tuned.json
   gdx serve [flags]          serve the best setup -> http://127.0.0.1:8089 (OpenAI API under /v1); plain `gdx [flags]` too
   gdx bench LABEL [flags]    speed bench, logged to bench/serve_results.jsonl
+  gdx bench --share          speed bench + a result file and a markdown block to paste in a GitHub issue
   gdx chat [flags]           server + web chat on http://127.0.0.1:8090 (opens the browser)
   gdx eval fetch|run|report  task evals (bench/evals/run_evals.py)
 
@@ -238,6 +239,131 @@ def bench_run(label, model, gen, think=False):
     return None
 
 
+# ---------- share a bench result ----------
+
+# sizes of the model files GDX was measured with (tools/get_models.py); a match means "same file as ours"
+REFERENCE_BYTES = {"Qwen3-30B-A3B-UD-Q3_K_XL.gguf": 13833048640, "Qwen3-30B-A3B-Q4_K_M.gguf": 18556685824}
+SHARE_DIR = G / "bench" / "share"
+
+
+def cuda_version():
+    """Highest CUDA version the driver supports, from the nvidia-smi header. None when unknown."""
+    import re
+    try:
+        out = subprocess.run(["nvidia-smi"], capture_output=True, text=True, timeout=30).stdout
+    except Exception:
+        return None
+    m = re.search(r"CUDA(?: UMD)? Version:\s*([\d.]+)", out)
+    return m.group(1) if m else None
+
+
+def gdx_version():
+    """(version from pyproject.toml, short git commit or None). '-modified' marks local changes to tracked files."""
+    import re
+    ver = None
+    try:
+        m = re.search(r'^version\s*=\s*"([^"]+)"', (G / "pyproject.toml").read_text(), re.M)
+        ver = m.group(1) if m else None
+    except OSError:
+        pass
+    commit = None
+    if shutil.which("git") and (G / ".git").exists():
+        git = ["git", "-C", str(G)]
+        commit = subprocess.run(git + ["rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip() or None
+        if commit and subprocess.run(git + ["status", "--porcelain", "--untracked-files=no"],
+                                     capture_output=True, text=True).stdout.strip():
+            commit += "-modified"
+    return ver, commit
+
+
+def server_build():
+    """Short description of the llama-server binary: prebuilt package, source build or a custom binary."""
+    mark = SERVER.parent / "GDX_PREBUILT.txt"
+    if mark.exists():
+        info = dict(x.split(": ", 1) for x in mark.read_text().splitlines() if ": " in x)
+        return f"prebuilt {info.get('built', '?')}, CUDA runtime {info.get('CUDA runtime', '?').split()[0]}"
+    return "custom (GOLDI_SERVER)" if os.environ.get("GOLDI_SERVER") else "source build"
+
+
+def share_result(a, model, r, gpu_start, extra):
+    """The shareable result. Only hardware, software and speed facts: no host name, user name, paths or addresses."""
+    ver, commit = gdx_version()
+    g = gpu_info() or gpu_start or {}
+    size = model.stat().st_size
+    ref = REFERENCE_BYTES.get(model.name)
+    return {
+        "schema": 1,
+        "date": datetime.date.today().isoformat(),
+        "gdx_version": ver,
+        "gdx_commit": commit,
+        "server": server_build(),
+        "gpu": g.get("name"),
+        "vram_mib": g.get("total"),
+        "vram_free_at_start_mib": (gpu_start or {}).get("free"),
+        "driver": g.get("driver"),
+        "cuda": cuda_version(),
+        "os": f"{platform.system()} {platform.release()}",
+        "ram_gib": round(ram_mib()[0] / 1024),
+        "pinned": not a.no_pin,
+        "model_file": model.name,
+        "model_bytes": size,
+        "model_is_reference_file": (size == ref) if ref else None,  # size check; no hash (hashing 14 GB takes minutes)
+        "settings": {"experts": a.experts, "leader": a.leader, "draft": a.draft if a.leader != "none" else 0,
+                     "ctx": a.ctx, "kv": a.kv, "cache_mib": a.cache_mib, "ngram": a.ngram, "think": a.think,
+                     "extra_flags": [x for x in extra if x.startswith("-")]},  # flag names only: values can hold paths
+        "tok_s_avg": r["tg_mean"],
+        "tok_s": r["tg_by_prompt"],
+        "draft_accept": r.get("draft_accept_rate"),
+        "peak_vram_mib": r.get("peak_vram_mib"),
+        "tokens_per_run": 512,
+        "runs_per_prompt": 2,
+    }
+
+
+def share_markdown(s):
+    st = s["settings"]
+    by_prompt = ", ".join(f"{k} {v:.1f}" for k, v in s["tok_s"].items())
+    accept = f"{100 * s['draft_accept']:.1f}%" if s.get("draft_accept") is not None else "- (no Leader)"
+    ref = {True: ", same file as the GDX reference", False: ", NOT the GDX reference file", None: ""}[s["model_is_reference_file"]]
+    flags = (", extra flags: " + " ".join(st["extra_flags"])) if st["extra_flags"] else ""
+    rows = [
+        ("GPU", f"{s['gpu']}, {s['vram_mib']} MiB VRAM ({s['vram_free_at_start_mib']} MiB free at start)"),
+        ("Driver / CUDA", f"{s['driver']} / {s['cuda'] or '?'}"),
+        ("OS / RAM", f"{s['os']} / {s['ram_gib']} GB, experts {'pinned' if s['pinned'] else 'not pinned'}"),
+        ("GDX", f"{s['gdx_version']} ({s['gdx_commit'] or 'no git commit'}), server: {s['server']}"),
+        ("Model", f"{s['model_file']} ({s['model_bytes']} bytes{ref})"),
+        ("Settings", f"{st['experts']} experts, Leader {st['leader']}, {st['draft']} draft, ctx {st['ctx']} {st['kv']} KV, "
+                     f"expert cache {st['cache_mib']} MiB{', thinking' if st['think'] else ''}{flags}"),
+        ("**tok/s, average**", f"**{s['tok_s_avg']:.1f}**"),
+        ("tok/s by prompt", by_prompt),
+        ("Draft accept", accept),
+        ("Date", s["date"]),
+    ]
+    out = ["### GDX benchmark result", "", "| Item | Value |", "|---|---|"] + [f"| {k} | {v} |" for k, v in rows]
+    out += ["", "<details><summary>JSON</summary>", "", "```json", json.dumps(s, indent=1), "```", "", "</details>"]
+    return "\n".join(out)
+
+
+def share(a, model, r, gpu_start, extra):
+    """Write bench/share/<date>-<gpu>.json and .md, and print the markdown block. Nothing is uploaded."""
+    import re
+    s = share_result(a, model, r, gpu_start, extra)
+    md = share_markdown(s)
+    SHARE_DIR.mkdir(parents=True, exist_ok=True)
+    slug = re.sub(r"[^a-z0-9]+", "-", (s["gpu"] or "gpu").lower()).strip("-")
+    stem = SHARE_DIR / f"{datetime.datetime.now():%Y%m%d-%H%M}-{slug}"
+    stem.with_suffix(".json").write_text(json.dumps(s, indent=1) + "\n")
+    stem.with_suffix(".md").write_text(md + "\n")
+    print("")
+    print("---------- copy from here ----------")
+    print(md)
+    print("---------- to here ----------")
+    print("")
+    log(f"saved bench/share/{stem.name}.json and .md. Nothing was uploaded.")
+    log("to share it, open a 'Benchmark result' issue and paste the block above:")
+    log("     https://github.com/nathanpi8/gdx/issues/new?template=benchmark-result.yml")
+
+
 # ---------- check and tune ----------
 
 def banner(model, meta, a):
@@ -370,6 +496,7 @@ def main(argv=None):
     ap.add_argument("--ngram", choices=NGRAMS, default="none", help="n-gram drafter tried before the Leader: copies text that repeats in the context (default none)")
     ap.add_argument("--threads", type=int, default=min(8, os.cpu_count() or 8))
     ap.add_argument("--port", type=int, default=8089)
+    ap.add_argument("--share", action="store_true", help="with --bench: save the result to bench/share/ and print a markdown block to paste in a GitHub issue (nothing is uploaded)")
     ap.add_argument("--check", action="store_true", help="check GPU, RAM, disk and files, then exit")
     ap.add_argument("--tune", action="store_true", help="benchmark cache sizes and draft counts on this machine, save gdx_tuned.json")
     ap.add_argument("--bench", metavar="LABEL", help="run bench/serve_bench.py with this label instead of serving")
@@ -406,6 +533,7 @@ def main(argv=None):
 
     tuned = load_tuned()
     meta = model_meta(model)
+    gpu_start = gpu_info()  # free VRAM before the server starts (for --share)
     if a.draft is None:
         a.draft = tuned["draft"] if tuned else 1
     if a.cache_mib is None:
@@ -425,7 +553,11 @@ def main(argv=None):
         if r is None:
             sys.exit(f"GDX: bench failed, see bench/server_{a.bench}.log")
         print(json.dumps(r))
+        if a.share:
+            share(a, model, r, gpu_start, extra)
         return
+    if a.share:
+        sys.exit(f"GDX: --share works with the bench only: {GDX_CMD} bench --share")
     cmd = [str(SERVER), "-m", str(model), "--port", str(a.port), "-np", "1", "-t", str(a.threads), "-fa", "on"] + gen
     print(" ".join(cmd))
     if not a.dry_run:
@@ -614,7 +746,9 @@ def cli(argv=None):
         argv = ["--tune"] + argv
     elif cmd == "bench":
         if not argv or argv[0].startswith("-"):
-            sys.exit("GDX: usage: gdx bench LABEL [flags]")
+            if "--share" not in argv:
+                sys.exit(f"GDX: usage: {GDX_CMD} bench LABEL [flags]   (or {GDX_CMD} bench --share to share a result)")
+            argv = ["share"] + argv  # label for bench/serve_results.jsonl and the server log
         argv = ["--bench"] + argv
     main(argv)
     return 0
