@@ -64,7 +64,7 @@ LEADERS = {
     "v2-q5": G / "models" / "GDX-Leader-Qwen3-30B-A3B-Q5_K_M.gguf",
 }
 DEFAULT_LEADER = "v2-q5"
-# learned eviction (--evict, off by default, needs the Leader): a small MLP that predicts which cached experts are used in the
+# learned eviction (on by default, --no-evict turns it off, needs the Leader): a small MLP that predicts which cached experts are used in the
 # next steps; the cache evicts those last. A separate file in the Leader repo (tools/get_models.py), so the Leader file
 # and its hash do not change. The file is checked against this sha256 at start-up.
 EVICTOR = G / "models" / "GDX-Evictor-Qwen3-30B-A3B-N8-Q8_0.gpn"
@@ -188,7 +188,7 @@ def evictor_ok(quiet=False):
     """True when the evictor file is there and has the expected sha256; else says why learned eviction stays off."""
     why = None
     if not EVICTOR.exists():
-        why = f"evictor file not found ({EVICTOR}); get it with gdx download"
+        why = f"evictor file not found ({EVICTOR.name}); get it with gdx download"
     else:
         h = hashlib.sha256()
         with open(EVICTOR, "rb") as f:
@@ -199,6 +199,23 @@ def evictor_ok(quiet=False):
     if why and not quiet:
         log(why + ": learned eviction off, the cache uses its default eviction (ClassLRU)")
     return why is None
+
+
+def parallel_slots(extra):
+    """Number of server slots asked for in the extra llama-server flags (-np N / --parallel N); gdx itself uses 1."""
+    n = 1
+    for i, x in enumerate(extra):
+        v = None
+        if x in ("-np", "--parallel") and i + 1 < len(extra):
+            v = extra[i + 1]
+        elif x.startswith("--parallel="):
+            v = x.split("=", 1)[1]
+        if v is not None:
+            try:
+                n = int(v)
+            except ValueError:
+                pass
+    return n
 
 
 def auto_cache_mib(meta, leader, ctx, kv, tuned, quiet=False, evict=False):
@@ -313,7 +330,7 @@ def check(a, model, leader):
     if leader:
         print(f"Leader    : {leader} {'OK' if leader.exists() else 'MISSING: run ' + GDX_CMD + ' download (or use --leader none)'}")
         ok &= leader.exists()
-        print(f"Evictor   : {EVICTOR} {'OK' if evictor_ok(quiet=True) else 'not there (optional, for --evict): ' + GDX_CMD + ' download'}")
+        print(f"Evictor   : {EVICTOR} {'OK' if evictor_ok(quiet=True) else 'not there (optional, learned eviction is off without it): ' + GDX_CMD + ' download'}")
     if model.exists():
         meta = model_meta(model)
         size = model.stat().st_size >> 20
@@ -403,8 +420,9 @@ def main(argv=None):
     ap.add_argument("--tune", action="store_true", help="benchmark cache sizes and draft counts on this machine, save gdx_tuned.json")
     ap.add_argument("--bench", metavar="LABEL", help="run bench/serve_bench.py with this label instead of serving")
     ap.add_argument("--think", action="store_true", help="bench in thinking mode")
-    ap.add_argument("--evict", action="store_true",
-                    help=f"learned eviction: the evictor ({EVICTOR.name}) picks which cached experts to keep (needs the Leader; +3-5%% tok/s)")
+    ap.add_argument("--evict", dest="evict", action="store_true", default=None,
+                    help=f"learned eviction, on by default: the evictor ({EVICTOR.name}) picks which cached experts to keep (needs the Leader; +3-5%% tok/s, same output)")
+    ap.add_argument("--no-evict", dest="evict", action="store_false", help="turn learned eviction off (the cache uses ClassLRU only)")
     ap.add_argument("--evict-low", type=float, default=EVICTOR_LOW, help=argparse.SUPPRESS)
     ap.add_argument("--dry-run", action="store_true")
     a, extra = ap.parse_known_args(argv)
@@ -432,16 +450,27 @@ def main(argv=None):
         sys.exit(f"GDX: Leader file not found: {leader}")
     if not SERVER.exists() and not a.dry_run:
         sys.exit(f"GDX: llama-server not found: {SERVER}\n  build it first: {GDX_CMD} setup")
+    asked = a.evict is True  # typed --evict; None = the default (on), False = --no-evict
+    a.evict = a.evict is not False
     if a.evict:
         # the evictor runs in verify passes (token + draft): no Leader, no verify passes
         if not leader:
-            log("--evict needs the Leader: learned eviction off")
+            if asked:
+                log("--evict needs the Leader: learned eviction off")
+            a.evict = False
+        elif parallel_slots(extra) > 1:
+            # several slots share the cache: the evictor predicts for one sequence and keeps the wrong experts
+            # (measured at -np 2: 68.1 -> 59.1 tok/s total), so it stays off
+            log("learned eviction off: it is for one slot (-np 1); with several slots it is slower")
             a.evict = False
         elif not evictor_ok():
             a.evict = False
         elif PREBUILT_MARK.exists() and "learned-eviction" not in PREBUILT_MARK.read_text(errors="ignore"):
-            log(f"this prebuilt server has no learned eviction (made before it): learned eviction off. "
-                f"Update it: delete {PREBUILT_MARK.parent} and run gdx setup --prebuilt (or gdx setup --source)")
+            if asked:
+                log(f"this prebuilt server has no learned eviction (made before it): learned eviction off. "
+                    f"Update it: delete {PREBUILT_MARK.parent} and run gdx setup --prebuilt (or gdx setup --source)")
+            else:
+                log("learned eviction off: this prebuilt server was made before it (details: docs/learned-eviction.md)")
             a.evict = False
         else:
             os.environ["GOLDI_EVICT"] = str(EVICTOR)
