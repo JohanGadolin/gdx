@@ -123,8 +123,8 @@ AMD and Apple GPUs are not supported. The patch has CUDA kernels only.
 | `--experts N` | 6 | Experts per token. 8 is the model default: about 17% slower, same scores within noise |
 | `--leader NAME\|none` | v2-q5 | The draft head. `none` turns speculative decoding off |
 | `--draft N` | from `gdx tune`, else 1 | Tokens guessed per step. 1 was fastest on the RTX 3050; try 2 on bigger GPUs |
-| `--ctx N` | 4096 | Context length. Each extra token of context takes 96 KiB of VRAM from the expert cache. 16k: 76 tok/s; 32k: 59 tok/s (78 with `--kv q8`) |
-| `--kv f16\|q8` | f16 | KV cache type. q8 halves the KV memory. Use it for long context: at 32k it is 78 tok/s against 59 with f16 |
+| `--ctx N` | 4096 | Context length. Each extra token of context takes 96 KiB of VRAM from the expert cache. 16k: 76 tok/s; 32k: 59 tok/s (78 with `--kv q8`), measured with short prompts. With a long conversation in the context it is much slower ([TROUBLESHOOTING](docs/TROUBLESHOOTING.md#speed)) |
+| `--kv f16\|q8` | f16 | KV cache type. q8 halves the KV memory. Use it for long context: at 32k it is 78 tok/s against 59 with f16 (short prompts) |
 | `--cache-mib N` | auto | Expert cache size. Auto = free VRAM minus a reserve. Too big makes the driver spill to system RAM, which is very slow |
 | `--no-pin` | auto | Do not pin the model in RAM. Needed when RAM is small. Slower |
 | `--think` | off | Benchmarks with Qwen3 thinking mode (the server itself always allows it) |

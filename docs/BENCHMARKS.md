@@ -226,6 +226,9 @@ The KV cache takes its VRAM from the expert cache:
 | 32768, f16 | 2428 (auto) | 58.88 | 48.89 / 54.78 / 72.96 | 7781 MiB |
 | 32768, q8 | 3992 (auto) | **78.36** | 68.19 / 80.91 / 85.99 | 7780 MiB |
 
+These runs use the short benchmark prompts: they show what a larger `--ctx` costs in VRAM, not the speed with a full context
+(a filled context is much slower, see [TROUBLESHOOTING.md](TROUBLESHOOTING.md#speed)).
+
 For long contexts use `--kv q8`: at 32k it is 33% faster than f16 KV (78.36 vs 58.88 tok/s), because the
 smaller KV cache leaves 1.5 GB more for experts. At short context q8 KV does not help: 90.4 tok/s at a 6300 MiB
 cache with q8 KV against 92.6 tok/s at 6000 MiB with f16 KV (older build, 2 drafts).

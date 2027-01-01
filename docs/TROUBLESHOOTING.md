@@ -31,8 +31,22 @@ The saved tuning is from another GPU. Run `gdx tune` again.
 Pinned experts need the model size + 8 GB of RAM (about 22 GB for Q3). With less, GDX reads experts from the model file, which is slower.
 Close other programs or add RAM. With less than the model size + 4 GB, `gdx check` fails.
 
-**Long prompts are slow.**
-Prompt processing on 8 GB is about 220-280 tok/s, because a prompt batch needs many experts. The tok/s counter shows decode speed.
+**Long prompts are slow to start.**
+Prompt processing on 8 GB is about 220-600 tok/s, because a prompt batch needs many experts. The tok/s counter shows decode speed.
+A community test (RTX 5060 Laptop) waited about 1.4 s for the first word at 1k tokens of prompt, 12 s at 8k, 26 s at 16k and 50 s at 28k.
+The likely cause: the experts that are not in VRAM are copied again for each 512-token chunk of the prompt. Not fixed yet.
+In a chat, the server keeps the part of the conversation it has already read, so later turns only read the new text
+(in that test, 50 s became 0.1 s).
+
+**Long conversations generate slower.**
+Generation slows down as the context fills: in the same community test 108 tok/s with 1k tokens in the context, 60 at 8k,
+43 at 16k and 28 at 28k. The GPU stayed busy while PCIe traffic dropped, so attention is the likely cause, not expert copies.
+Not fixed yet. The `--ctx` numbers in the README were measured with short prompts.
+
+**Speed falls to about a third in the middle of a session and stays there.**
+Another program took VRAM while the server was running. The expert cache was sized at start, so it no longer fits and the
+driver moves part of it to system RAM. It does not recover by itself: close the other program and restart `gdx serve`
+(or `gdx chat`), which sizes the cache again.
 
 **More than one user is slow.**
 GDX is built for one user. Each user needs different experts, so cache misses grow. See [BENCHMARKS.md](BENCHMARKS.md), Section 3.5.
@@ -86,5 +100,6 @@ Windows: `set CUDA_ARCH=86`, delete `llama.cpp\build`, run `tools\build_llama.ba
 - **Linux is not tested end to end.** The scripts exist. All measurements are on Windows 11.
 - **One model.** The launcher and the Leader support Qwen3-30B-A3B only.
 - **NVIDIA only, one GPU.**
+- **Long contexts are slow**: slow first word on long prompts and slower generation with a full context (see [Speed](#speed)).
 - **Greedy output can differ between setups.** Changing `--draft`, `--ngram`, `--kv`, `--experts` or the GPU can flip near-tie tokens. For one setup, output is reproducible.
 - **Benchmark numbers move a few percent between runs**, mostly because free VRAM changes. Compare setups in the same session.
