@@ -34,14 +34,17 @@ Close other programs or add RAM. With less than the model size + 4 GB, `gdx chec
 **Long prompts are slow to start.**
 Prompt processing on 8 GB is about 220-600 tok/s, because a prompt batch needs many experts. The tok/s counter shows decode speed.
 A community test (RTX 5060 Laptop) waited about 1.4 s for the first word at 1k tokens of prompt, 12 s at 8k, 26 s at 16k and 50 s at 28k.
-The likely cause: the experts that are not in VRAM are copied again for each 512-token chunk of the prompt. Not fixed yet.
+The likely cause: the experts that are not in VRAM are copied again for each 512-token chunk of the prompt. Every engine
+that keeps experts in system RAM has this cost (llama.cpp `--cpu-moe`, Ollama); larger chunks could cut it. Not changed yet.
 In a chat, the server keeps the part of the conversation it has already read, so later turns only read the new text
 (in that test, 50 s became 0.1 s).
 
 **Long conversations generate slower.**
-Generation slows down as the context fills: in the same community test 108 tok/s with 1k tokens in the context, 60 at 8k,
-43 at 16k and 28 at 28k. The GPU stayed busy while PCIe traffic dropped, so attention is the likely cause, not expert copies.
-Not fixed yet. The `--ctx` numbers in the README were measured with short prompts.
+Every model slows down as the context fills, because each new token reads the whole context (attention; for Qwen3-30B-A3B
+96 KiB per token). In the same community test: 108 tok/s with 1k tokens in the context, 60 at 8k, 43 at 16k and 28 at 28k.
+The GPU stayed busy while PCIe traffic dropped, so attention is the likely cause, not expert copies. The drop is larger than
+reading the context alone explains, so part of it may be in the GDX setup (verify passes, q8 KV, the Leader); not measured yet.
+The `--ctx` numbers in the README were measured with short prompts.
 
 **Speed falls to about a third in the middle of a session and stays there.**
 Another program took VRAM while the server was running. The expert cache was sized at start, so it no longer fits and the
