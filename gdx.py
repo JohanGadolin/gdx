@@ -310,6 +310,7 @@ def share_result(a, model, r, gpu_start, extra):
         "model_is_reference_file": (size == ref) if ref else None,  # size check; no hash (hashing 14 GB takes minutes)
         "settings": {"experts": a.experts, "leader": a.leader, "draft": a.draft if a.leader != "none" else 0,
                      "ctx": a.ctx, "kv": a.kv, "cache_mib": a.cache_mib, "ngram": a.ngram, "think": a.think,
+                     "learned_eviction": bool(os.environ.get("GOLDI_EVICT")),  # set by gdx when learned eviction is on
                      "extra_flags": [x for x in extra if x.startswith("-")]},  # flag names only: values can hold paths
         "tok_s_avg": r["tg_mean"],
         "tok_s": r["tg_by_prompt"],
@@ -333,7 +334,8 @@ def share_markdown(s):
         ("GDX", f"{s['gdx_version']} ({s['gdx_commit'] or 'no git commit'}), server: {s['server']}"),
         ("Model", f"{s['model_file']} ({s['model_bytes']} bytes{ref})"),
         ("Settings", f"{st['experts']} experts, Leader {st['leader']}, {st['draft']} draft, ctx {st['ctx']} {st['kv']} KV, "
-                     f"expert cache {st['cache_mib']} MiB{', thinking' if st['think'] else ''}{flags}"),
+                     f"expert cache {st['cache_mib']} MiB{', learned eviction' if st.get('learned_eviction') else ''}"
+                     f"{', thinking' if st['think'] else ''}{flags}"),
         ("**tok/s, average**", f"**{s['tok_s_avg']:.1f}**"),
         ("tok/s by prompt", by_prompt),
         ("Draft accept", accept),
