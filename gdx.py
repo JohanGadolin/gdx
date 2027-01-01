@@ -716,8 +716,8 @@ def main(argv=None):
             sys.exit(f"GDX: bench failed, see bench/server_{a.bench}.log")
         print(json.dumps(r))
         rate = r.get("draft_accept_rate")
-          if rate is not None and rate < 0.2:
-              log("almost all the Leader's guesses were rejected; model may be damaged, run gdx download --verify")
+        if rate is not None and rate < 0.2:
+            log("almost all the Leader's guesses were rejected; model may be damaged, run gdx download --verify")
         if a.share:
             share(a, model, r, gpu_start, extra)
         return
