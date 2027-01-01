@@ -1,13 +1,16 @@
 """Download the GDX model files into models/ (also: gdx download).
 
   python tools/get_models.py                          # Trailer + Leader
-  python tools/get_models.py --only leader            # Leader only
+  python tools/get_models.py --only leader            # Leader (and the evictor) only
+  python tools/get_models.py --only evictor           # evictor only (learned eviction, --evict)
   python tools/get_models.py --leader-url URL         # Leader from another URL
   python tools/get_models.py --verify                 # also check sha256 against Hugging Face (slow)
 
 Files:
   Trailer  Qwen3-30B-A3B-UD-Q3_K_XL.gguf                       ~13.8 GB, from unsloth/Qwen3-30B-A3B-GGUF
   Leader   GDX-Leader-Qwen3-30B-A3B-Q5_K_M.gguf                 ~0.1 GB, from the GDX Leader repo on Hugging Face
+  Evictor  GDX-Evictor-Qwen3-30B-A3B-N8-Q8_0.gpn               ~18 MB, same repo; optional (learned eviction, --evict),
+           always checked against its sha256. If it is missing, GDX runs with the default cache eviction.
 
 Downloads go to <name>.part first and are renamed when complete. Run the script again to resume
 after a break (HTTP Range). Files that are already complete are skipped.
@@ -33,13 +36,45 @@ TRAILER = {
     "repo": "unsloth/Qwen3-30B-A3B-GGUF",
     "size": 13833048640,  # size of the file GDX was measured with
 }
-# Hugging Face repo of the Leader; env GOLDI_LEADER_REPO overrides it.
-LEADER_REPO = os.environ.get("GOLDI_LEADER_REPO", "gpuslayer/GDX-Leader-Qwen3-30B-A3B")
+# Hugging Face repo of the Leader and the evictor; env GOLDI_LEADER_REPO overrides it.
+# The repo was first published as gpuslayer/GDX-Leader-Qwen3-30B-A3B: that id is tried when the new one fails.
+LEADER_REPO = os.environ.get("GOLDI_LEADER_REPO", "gpuslayer/GDX-Qwen3-30B-A3B")
+LEADER_REPO_OLD = "gpuslayer/GDX-Leader-Qwen3-30B-A3B"
+
+
+def hf_urls(name):
+    """Download URLs of a file in the Leader repo: the current repo id first, then the old one."""
+    repos = [LEADER_REPO] + ([LEADER_REPO_OLD] if "GOLDI_LEADER_REPO" not in os.environ else [])
+    return [f"https://huggingface.co/{r}/resolve/main/{name}" for r in repos]
 LEADER = {
     "label": "Leader",
     "name": "GDX-Leader-Qwen3-30B-A3B-Q5_K_M.gguf",
     "size": 99825056,
 }
+# evictor for learned eviction (gdx serve --evict): a separate file in the Leader repo, so the Leader file stays the same.
+# Optional: when it cannot be downloaded, everything else still works (the cache uses its default eviction).
+EVICTOR = {
+    "label": "Evictor",
+    "name": "GDX-Evictor-Qwen3-30B-A3B-N8-Q8_0.gpn",
+    "size": 18973014,
+    "sha256": "28c7d5efc9d471bf1a50c613fd7b13d1b6e320aa67c1c72acc9d4759882b37fd",
+    "optional": True,
+}
+
+
+EVICTOR_OFF = "learned eviction (--evict) stays off; the cache uses its default eviction (ClassLRU)."
+
+
+def optional_missing(j, dest):
+    """Plan entry for a file the server does not give: None (an error), or for an optional file the local copy
+    (checked by its sha256 later) or a note that it is skipped."""
+    if not j.get("optional"):
+        return None
+    if dest.exists():
+        print("  using the file that is already here")
+        return dict(j, dest=dest, size=None, known=j["size"], sha=None, skip=True, have=0)
+    print(f"  {j['label']} not available: {EVICTOR_OFF}")
+    return dict(j, missing=True, skip=True)
 
 
 def human(n):
@@ -217,7 +252,7 @@ def sha256_file(path):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--models-dir", default=str(ROOT / "models"), help="where to put the files (default: models/)")
-    ap.add_argument("--only", choices=["all", "trailer", "leader"], default="all")
+    ap.add_argument("--only", choices=["all", "trailer", "leader", "evictor"], default="all")
     ap.add_argument("--leader-url", default=os.environ.get("GOLDI_LEADER_URL"),
                     help="URL of the Leader GGUF (default: env GOLDI_LEADER_URL)")
     ap.add_argument("--hf-token", default=os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN"),
@@ -235,10 +270,10 @@ def main():
         url = f"https://huggingface.co/{TRAILER['repo']}/resolve/{a.revision}/{TRAILER['name']}"
         jobs.append(dict(TRAILER, url=url))
     if a.only in ("all", "leader"):
-        if not a.leader_url and not LEADER_REPO.startswith("OWNER/"):
-            a.leader_url = f"https://huggingface.co/{LEADER_REPO}/resolve/main/{LEADER['name']}"
         if a.leader_url:
             jobs.append(dict(LEADER, url=a.leader_url))
+        elif not LEADER_REPO.startswith("OWNER/"):
+            jobs.append(dict(LEADER, urls=hf_urls(LEADER["name"])))
         else:
             print("Leader: no URL given, skipped.")
             print("  The Leader (draft head) has no public download yet. When you have its URL, run:")
@@ -247,6 +282,8 @@ def main():
             print(f"    {mdir / LEADER['name']}")
             print(f"  Without it, run {GDX_CMD} serve --leader none (slower).")
             print()
+    if a.only in ("all", "leader", "evictor") and not LEADER_REPO.startswith("OWNER/"):
+        jobs.append(dict(EVICTOR, urls=hf_urls(EVICTOR["name"])))
 
     if not jobs:
         return 0
@@ -256,17 +293,21 @@ def main():
     for j in jobs:
         dest = mdir / j["name"]
         print(f"{j['label']}: {j['name']}")
-        print(f"  from {j['url']}")
-        try:
-            size, sha = probe(j["url"], a.hf_token)
-        except urllib.error.HTTPError as e:
-            print("  " + explain_http_error(e, j["url"]))
-            plan.append(None)
+        found = None
+        for url in j.get("urls") or [j["url"]]:  # the current repo id first, then the old one
+            print(f"  from {url}")
+            try:
+                found = (url,) + probe(url, a.hf_token)
+                break
+            except urllib.error.HTTPError as e:
+                print("  " + explain_http_error(e, url))
+            except (urllib.error.URLError, OSError) as e:
+                print(f"  cannot reach the server: {e}")
+        if found is None:
+            plan.append(optional_missing(j, dest))
             continue
-        except (urllib.error.URLError, OSError) as e:
-            print(f"  cannot reach the server: {e}")
-            plan.append(None)
-            continue
+        url, size, sha = found
+        j = dict(j, url=url)
         if size is None:
             print(f"  server did not report a size; expecting about {human(j['size'])}")
         elif size != j["size"]:
@@ -308,13 +349,29 @@ def main():
         if p is None:
             ok = False
             continue
+        if p.get("missing"):  # optional file that is not available: not an error
+            continue
         if not p["skip"]:
             print(f"\nDownloading {p['label']}: {p['name']}")
             t0 = time.time()
             if not download(p["url"], p["dest"], p["size"], a.hf_token):
-                ok = False
+                if p.get("optional"):
+                    print(f"  {p['label']} not downloaded: {EVICTOR_OFF}")
+                else:
+                    ok = False
                 continue
             print(f"  done in {int(time.time() - t0)} s -> {p['dest']}")
+        if p.get("sha256"):  # small file with a fixed hash: always checked
+            got = sha256_file(p["dest"])
+            if got == p["sha256"]:
+                print(f"  {p['name']}: sha256 OK")
+            else:
+                bad = p["dest"].with_name(p["dest"].name + ".bad")
+                os.replace(p["dest"], bad)
+                print(f"  {p['name']}: sha256 MISMATCH (got {got}, expected {p['sha256']}); moved to {bad.name}.")
+                print(f"  {EVICTOR_OFF}" if p.get("optional") else "  Run again to download it again.")
+                ok &= bool(p.get("optional"))
+            continue
         if a.verify:
             if not p["sha"]:
                 print(f"  {p['name']}: no sha256 from the server, cannot verify.")

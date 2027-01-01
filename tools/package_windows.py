@@ -9,7 +9,7 @@ Then:
 
 The zip holds llama-server.exe, its DLLs, cudart/cublas/cublasLt from CUDA_PATH (redistributable under the
 NVIDIA CUDA EULA), the llama.cpp license and GDX_PREBUILT.txt. Upload it as a GitHub release asset named
-gdx-llama-win-x64-cuda<major>.zip (gdx.py PREBUILT_URL).
+gdx-llama-win-x64-cuda<major>.zip in a release whose tag is the first one in gdx.py PREBUILT_URLS.
 """
 import argparse, datetime, glob, os, subprocess, sys, zipfile
 from pathlib import Path
@@ -48,6 +48,7 @@ def main():
     info = (f"GDX prebuilt llama-server\n"
             f"built: {datetime.date.today().isoformat()}\n"
             f"llama.cpp commit: {commit} + patches/llama.cpp-gdx.patch\n"
+            f"features: learned-eviction\n"
             f"CUDA runtime: {major} (needs NVIDIA driver 580 or newer)\n"
             f"GPU types: {cache_val('CMAKE_CUDA_ARCHITECTURES')}\n"
             f"portable CPU code (GGML_NATIVE): {cache_val('GGML_NATIVE')}\n"

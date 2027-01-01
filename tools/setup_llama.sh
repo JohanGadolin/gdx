@@ -14,6 +14,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 DIR="$ROOT/llama.cpp"
 PATCH="$ROOT/patches/llama.cpp-gdx.patch"
+DELTA="$ROOT/patches/learned-eviction.patch"  # the same change for a tree that has the older GDX patch
 REPO="$(awk '$1 == "repo" { print $2 }' "$ROOT/patches/UPSTREAM")"
 COMMIT="$(awk '$1 == "commit" { print $2 }' "$ROOT/patches/UPSTREAM")"
 REPO="${GOLDI_LLAMA_REPO:-$REPO}"
@@ -45,9 +46,13 @@ fi
 # 2. apply the patch (once)
 if git -C "$DIR" apply --reverse --check "$PATCH" >/dev/null 2>&1; then
     echo "Patch already applied"
-elif git -C "$DIR" apply --check "$PATCH"; then
+elif git -C "$DIR" apply --check "$PATCH" 2>/dev/null; then
     git -C "$DIR" apply "$PATCH"
     echo "Patch applied: $PATCH"
+elif git -C "$DIR" apply --check "$DELTA" 2>/dev/null; then
+    # a tree with the GDX patch from before learned eviction: add only the learned-eviction part
+    git -C "$DIR" apply "$DELTA"
+    echo "Patch updated (learned eviction added): $DELTA"
 else
     echo "error: the patch does not apply to $DIR (local changes?)." >&2
     echo "       Delete the llama.cpp folder and run this script again." >&2

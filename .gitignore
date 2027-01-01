@@ -4,6 +4,7 @@ models/.gdx_meta.json
 gdx_tuned.json
 *.gguf
 *.safetensors
+*.gpn
 
 # patched llama.cpp checkout and builds (tools/setup_llama.*)
 llama.cpp/

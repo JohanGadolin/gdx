@@ -219,6 +219,19 @@ Notes:
 - With the Leader, 2 users give the highest aggregate (90.2). At 8 users the Leader gives no gain.
 - GDX is built for one user. For many users, use a GPU that holds the whole model.
 
+### 3.6 Learned eviction (on by default, `--no-evict` turns it off)
+
+A small open model, the evictor, tells the expert cache which experts the next steps will use; the cache evicts those last.
+Same build, with and without the evictor, 5 interleaved reps, md5 identical in every run ([learned-eviction.md](learned-eviction.md)):
+
+| cache | prompts | without (`--no-evict`) | with |
+|---|---|---|---|
+| 5000 MiB | bench | 91.75 | **96.00** (+4.6%) |
+| 5000 MiB | unseen | 89.48 | **92.72** (+3.6%) |
+| 4700 MiB | thinking mode, 1024 tokens | 86.56 | **88.73** (+2.5%) |
+
+With several slots (`-np 2`) it is slower (68.1 -> 59.1 tok/s total), so GDX turns it off there.
+
 ## 4. Quality
 
 ### 4.1 Our three setups

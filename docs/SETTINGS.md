@@ -46,6 +46,7 @@ Flags that `gdx.py` does not know go to `llama-server` unchanged (for example `g
 | `--threads N` | min(8, CPU count) | CPU threads for llama-server. |
 | `--port N` | `8089` | HTTP port. The OpenAI API is under `/v1`. |
 | `--think` | off | With `gdx bench`: uses Qwen3 thinking mode. |
+| `--no-evict` | (eviction on) | Turns learned eviction off. Learned eviction: a small open model picks which cached experts to keep. On by default when the Leader is on. See [learned-eviction.md](learned-eviction.md). |
 | `--dry-run` | off | Prints the command and stops. |
 
 The commands that were flags before:
@@ -343,6 +344,8 @@ A value that you set yourself wins.
 | `GOLDI_MMVQ_MOE_RPB` | auto | Rows per block, 2 or 4. Auto: 4 for K <= 1024, else 2. |
 | `GOLDI_MMVQ_GROUP`, `GOLDI_MMVQ_UNITS` | 0 | Experimental kernels. Slower or no gain. Keep off. |
 | `GOLDI_PREFETCH=n` | 0 | Experimental expert prefetch. No speed gain and output is not deterministic. Do not use. |
+| `GOLDI_EVICT=path` | unset (off) | Evictor file for learned eviction (`gdx.py` sets it unless `--no-evict`). Only verify passes of 2-8 tokens use it. See [learned-eviction.md](learned-eviction.md). |
+| `GOLDI_EVICT_LOW=p` | 0.02 | Learned eviction keeps the cached experts with predicted use >= p. |
 | `GOLDI_TIMING=1` | 0 | Prints the wall time per server phase every 256 steps. |
 | `GOLDI_MODEL`, `GOLDI_THINK` | - | Used by `bench/serve_bench.py` (`gdx bench` sets them). |
 | `GOLDI_EVAL_IFEVAL=1` | 0 | `bench/evals/run_evals.py`: also runs IFEval (541 prompts) and MMLU-Redux with reasoning (~45 min more). |

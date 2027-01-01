@@ -87,6 +87,7 @@ More detail and troubleshooting: [QUICKSTART.md](QUICKSTART.md).
 | `--cache-mib N` | auto | Expert cache size. Auto = free VRAM minus a reserve. Too big makes the driver spill to system RAM, which is very slow |
 | `--no-pin` | auto | Do not pin the model in RAM. Needed when RAM is small. Slower |
 | `--think` | off | Benchmarks with Qwen3 thinking mode (the server itself always allows it) |
+| `--no-evict` | (eviction on) | Turns learned eviction off. Learned eviction (on by default): a small open model ([docs/learned-eviction.md](docs/learned-eviction.md)) tells the expert cache which experts to keep. +3.4-4.6% tok/s, same output |
 | `--port N` | 8089 | Server port |
 
 `gdx tune` measures cache sizes and draft lengths on your GPU and saves the best to `gdx_tuned.json`. `gdx check` prints GPU, RAM, disk, files and the planned settings.
@@ -138,7 +139,7 @@ Workstation and server cases (MiniMax-M2, Qwen3-235B, Qwen3.5-397B, DeepSeek) ar
 | `leader/`, `data/` | Leader training code |
 | `docs/` | How it works, settings, benchmarks, research log |
 
-The Leader weights are on Hugging Face: [gpuslayer/GDX-Leader-Qwen3-30B-A3B](https://huggingface.co/gpuslayer/GDX-Leader-Qwen3-30B-A3B) (Apache-2.0). Files: `GDX-Leader-Qwen3-30B-A3B-Q5_K_M.gguf` (default, about 100 MB) and `GDX-Leader-Qwen3-30B-A3B-BF16.gguf`. `gdx download` gets them.
+The Leader and evictor weights are on Hugging Face: [gpuslayer/GDX-Qwen3-30B-A3B](https://huggingface.co/gpuslayer/GDX-Qwen3-30B-A3B) (Apache-2.0). Files: `GDX-Leader-Qwen3-30B-A3B-Q5_K_M.gguf` (default, about 100 MB), `GDX-Leader-Qwen3-30B-A3B-BF16.gguf` and `GDX-Evictor-Qwen3-30B-A3B-N8-Q8_0.gpn` (18 MB, learned eviction). `gdx download` gets them.
 
 ## License
 

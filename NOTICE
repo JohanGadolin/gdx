@@ -15,6 +15,6 @@ Third-party components:
   Apache License 2.0 (see bench/evals/ifeval/LICENSE).
 
 Models are not included. gdx download (tools/get_models.py) downloads them from their own
-repositories, under their own licenses: Qwen3-30B-A3B GGUF (unsloth, Apache-2.0) and the GDX Leader
-(gpuslayer/GDX-Leader-Qwen3-30B-A3B, Apache-2.0, fine-tuned from AngelSlim/Qwen3-a3B_eagle3,
+repositories, under their own licenses: Qwen3-30B-A3B GGUF (unsloth, Apache-2.0) and the GDX Leader and evictor
+(gpuslayer/GDX-Qwen3-30B-A3B, formerly gpuslayer/GDX-Leader-Qwen3-30B-A3B, Apache-2.0; the Leader is fine-tuned from AngelSlim/Qwen3-a3B_eagle3,
 Copyright (C) 2025 Tencent, Apache-2.0).
