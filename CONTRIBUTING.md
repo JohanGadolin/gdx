@@ -1,6 +1,6 @@
 # Contributing
 
-GDX is new. The most useful help right now is results from other GPUs and clear bug reports.
+GDX is new. The most useful help right now is results from other GPUs and clear bug reports. Also in the future we plan to make other MoE models usable on tight hardware constraints.
 
 ## Share a speed result
 
