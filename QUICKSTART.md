@@ -189,7 +189,7 @@ Give these to `gdx serve`, `gdx chat` or `gdx bench`, for example `gdx serve --c
 | Switch | What it does |
 |---|---|
 | `--ctx N` | Context length in tokens (default 4096). Each 1k tokens takes about 96 MiB of VRAM (f16) away from the expert cache, so speed falls a little. |
-| `--kv q8` | Store the context (KV cache) in q8_0: about half the VRAM per token. Greedy output changes slightly. |
+| `--kv q8` | Store the context (KV cache) in q8_0: about half the VRAM per token. Greedy output changes slightly. The default (`auto`) does this above `--ctx 16384`. |
 | `--cache-mib N` | Set the expert cache size in MiB by hand. |
 | `--leader none` or `v2-q5` | `none` = no draft head (slower). `v2-q5` = the shipped Leader (default). |
 | `--draft N` | Tokens the Leader guesses per step (default: tuned value, else 1). |

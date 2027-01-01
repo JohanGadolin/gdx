@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+Long context (RTX 3050 8 GB, `--ctx 32768`, context filled to 16k / 28k tokens: 34 -> 47 / 26 -> 38 tok/s; first token 42 -> 27 s / 83 -> 57 s):
+- Adaptive prompt batch: gdx picks the ubatch (4096/2048/1024) from free VRAM. Long prompts are read 2-3x faster; during
+  generation the buffer is lent to the expert cache, so short-chat speed stays the same at the same cache size.
+- Patch `fa-tile-q8`: on RTX 20/30 GPUs flash attention reads q8_0 KV in place instead of converting it every step. Needs the
+  patched server (`gdx setup --source`, or the next prebuilt release). `GOLDI_FA_TILEQ=0` turns it off.
+- `--kv auto` (new default): f16 KV up to `--ctx 16384`, q8_0 above.
+- `gdx bench --long [N]`: adds a long-context case (time to first token, decode tok/s) to the bench and to `--share`.
+
 ## 0.2.0 - 2027-01-01
 
 Prebuilt Windows server: release v0.2.0 (`gdx-llama-win-x64-cuda13.zip`), the same server as v0.1.0 plus learned eviction.

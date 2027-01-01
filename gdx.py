@@ -697,7 +697,8 @@ def main(argv=None):
         a.ubatch, a.ubatch_given = user_ubatch(extra) or UBATCH_BASE, user_ubatch(extra) is not None
     if a.kv == "q8":
         log("KV cache q8_0: greedy output differs slightly from the f16 KV setup")
-        if PREBUILT_MARK.exists() and "fa-tile-q8" not in PREBUILT_MARK.read_text(errors="ignore"):
+        mark = SERVER.parent / "GDX_PREBUILT.txt"  # the server that runs (GOLDI_SERVER may point to another build)
+        if mark.exists() and "fa-tile-q8" not in mark.read_text(errors="ignore"):
             # before the fa-tile-q8 patch the verify batch converts the whole q8_0 KV to f16 on every pass (GPUs before RTX 40)
             log("this prebuilt server converts q8_0 KV on every step: long contexts decode slower than with f16 KV on RTX 20/30 GPUs "
                 "(RTX 3050, 28k tokens: 27 tok/s vs 40 with the patched server: gdx setup --source, or the next prebuilt release)")

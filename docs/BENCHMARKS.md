@@ -505,7 +505,7 @@ Notes:
 - **Prompt processing (prefill) is not benchmarked** for GDX. Long prompts take longer than the tok/s numbers suggest.
 - **Multi-user.** The design is for one user. With 4 or more users each request gets 8-24 tok/s, and aggregate
   throughput does not grow. For many users, use a GPU that holds the whole model.
-- **Context.** Longer context takes VRAM from the expert cache: 76.27 tok/s at 16k, 58.88 at 32k (f16 KV), 78.36 at 32k with `--kv q8`. Speed with a filled long context is not measured.
+- **Context.** Longer context takes VRAM from the expert cache: 76.27 tok/s at 16k, 58.88 at 32k (f16 KV), 78.36 at 32k with `--kv q8`. With the context filled (`gdx bench --long`, `--ctx 32768`, q8 KV, patched server): 65 tok/s at 4k tokens, 47 at 16k, 38 at 28k.
 - **Windows driver.** On Windows the driver moves memory to system RAM when VRAM is over-committed. The speed then drops by about one third.
   `gdx.py` sets the cache from free VRAM; run `gdx tune` again if your desktop VRAM use changes.
 - **Other models.** The Leader and the tuning exist only for Qwen3-30B-A3B. Section 5.2 rows are design targets, not features.

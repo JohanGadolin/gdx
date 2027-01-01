@@ -18,7 +18,7 @@ The full history is in [RESEARCH_LOG.md](RESEARCH_LOG.md).
 | Serve the fastest setup | `gdx serve` |
 | Serve and open the web chat | `gdx chat` |
 | More context | `gdx serve --ctx 16384` |
-| More context, less VRAM per token | `gdx serve --ctx 32768 --kv q8` (78 tok/s at 32k) |
+| Long context | `gdx serve --ctx 32768` (q8 KV is picked by itself; 83 tok/s empty, 38 tok/s with 28k tokens in the context) |
 | Best quality (slower) | `gdx serve --quant q4 --experts 8` |
 | Print the llama-server command, do not start it | `gdx serve --dry-run` |
 
@@ -38,7 +38,7 @@ Flags that `gdx.py` does not know go to `llama-server` unchanged (for example `g
 | `--leader NAME` | `v2-q5` if its file exists, else `none` | Selects the draft head (the Leader). |
 | `--draft N` | tuned value, else `1` | Draft tokens per step when a Leader is used. |
 | `--ctx N` | `4096` | Context size in tokens. |
-| `--kv {f16,q8}` | `f16` | Type of the KV cache. |
+| `--kv {auto,f16,q8}` | `auto` | Type of the KV cache: f16 up to `--ctx 16384`, q8 above. |
 | `--cache-mib N` | automatic | VRAM for the expert cache, in MiB. |
 | `--cpu-share F` | `0.0` | Share of cache misses that the CPU computes. |
 | `--no-pin` | off (automatic when RAM is tight) | Keeps the experts in mmap memory, not in pinned RAM. |
@@ -168,18 +168,26 @@ Measured on the RTX 3050 8 GB (automatic cache, Leader, 1 draft, short prompts):
 | 32768, f16 | 2428 MiB | 58.88 | 48.89 / 54.78 / 72.96 |
 | 32768, q8 | 3992 MiB | 78.36 | 68.19 / 80.91 / 85.99 |
 
-For 32k, use `gdx serve --ctx 32768 --kv q8`. With a full context, attention costs more; that is not measured.
+The rows above are short prompts in an empty context. With the context filled, each step reads the whole KV cache, so speed falls.
+RTX 3050 8 GB, `--ctx 32768` (q8 KV, patched server), decode speed with the context filled: 65 tok/s at 4k tokens, 47 at 16k, 38 at 28k; first token after 6 s, 27 s and 57 s. `gdx bench --share --long` measures this on your GPU.
+
+The prompt batch (ubatch) is picked by gdx: the largest of 4096/2048/1024 that fits. A long prompt copies the uncached experts once
+per batch, so a big batch reads it 2-3x faster. During generation llama.cpp lends that buffer to the expert cache: measured at the
+same cache size, batch 4096 and batch 512 decode at the same speed (96.7-97.1 against 95.5-96.6 tok/s). `-ub N` overrides it.
 
 ### --kv
 
 | Value | VRAM per token | Effect |
 |---|---|---|
-| `f16` | 96 KiB | Default. |
+| `auto` | - | Default: `f16` up to `--ctx 16384`, `q8` above. |
+| `f16` | 96 KiB | |
 | `q8` | ~51 KiB | q8_0 keys and values. Greedy output changes slightly. |
 
 At a 4096 context, `q8` frees ~180 MiB. Measured: q8 KV with a 6300 MiB cache gave 90.4 tok/s.
 f16 KV with a 6000 MiB cache gave 92.6 tok/s. Use `q8` for long contexts, not for speed.
 At 32k context, q8 is much faster: 78.36 against 58.88 tok/s with f16, because it leaves 1.5 GB more for the expert cache.
+On RTX 20/30 GPUs the patched server reads q8 KV in place in flash attention (the `fa-tile-q8` part of the patch): with 28k
+tokens of context 38-40 tok/s against 27 without it. `GOLDI_FA_TILEQ=0` turns it off. RTX 40 and newer do not use it.
 
 ### --cache-mib
 
