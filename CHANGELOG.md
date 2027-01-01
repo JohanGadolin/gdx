@@ -1,10 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 - 2027-01-01
 
-Version number not set yet.
+Prebuilt Windows server: release v0.2.0 (`gdx-llama-win-x64-cuda13.zip`), the same server as v0.1.0 plus learned eviction.
 
 Added:
+- Learned eviction, on by default: a small open model (the evictor, 18 MB, on Hugging Face next to the Leader) tells the
+  expert cache which experts the next steps will use; the cache evicts those last. +3.4-4.6% tok/s on an RTX 3050, same
+  output. `--no-evict` turns it off. Off without the Leader and with several slots (`-np` > 1). See `docs/learned-eviction.md`.
+- `gdx setup --prebuilt` gets the v0.2.0 package (falls back to v0.1.0). With the v0.1.0 server, learned eviction is off.
 - `gdx bench --share`: runs the speed bench, saves the result in `bench/share/` (JSON and markdown) and prints a
   markdown block to paste into a GitHub issue. It has GPU, VRAM, driver, CUDA, OS, GDX version and commit, model file,
   settings, tok/s per prompt and the average, draft accept rate and the date. No host name, user name, paths or IP address.
@@ -16,6 +20,7 @@ Added:
 - `CONTRIBUTING.md`: how to report results and bugs.
 
 Changed:
+- Hugging Face repo renamed to `gpuslayer/GDX-Qwen3-30B-A3B` (old links redirect; GDX tries the old id too).
 - README: speed first, plain description, short install path, community results and the comparison.
 - QUICKSTART: troubleshooting moved to `docs/TROUBLESHOOTING.md`.
 
