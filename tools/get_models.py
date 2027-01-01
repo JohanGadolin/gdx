@@ -18,7 +18,7 @@ A Hugging Face token (--hf-token or env HF_TOKEN) is only needed if the repo ask
 
 Python 3 standard library only.
 """
-import argparse, hashlib, os, shutil, sys, time
+import argparse, hashlib, os, shutil, sys, time, json
 import urllib.error, urllib.parse, urllib.request
 
 GDX_CMD = ".\\gdx" if os.name == "nt" else "./gdx"  # how the user types the command in the repo folder
@@ -231,7 +231,26 @@ def download(url, dest, size, token):
     os.replace(part, dest)
     return True
 
+def mark_verified(path, sha):
+  notes_file = path.with_name(".verified.json")
+  notes = {}
+  try:
+    notes = json.loads(notes_file.read_text())
+  except (OSError, ValueError):
+    pass
+  st = path.stat()
+  notes[path.name] = {"size": st.st_size , "mtime_ns": st.st_mtime_ns , "sha256": sha}
+  notes_file.write_text(json.dumps(notes))
 
+def is_verified(path, sha):
+  notes_file = path.with_name(".verified.json")
+  try:
+    notes = json.loads(notes_file.read_text())
+  except (OSError, ValueError):
+    return False
+  st = path.stat()
+  return notes.get(path.name) == {"size": st.st_size , "mtime_ns": st.st_mtime_ns , "sha256": sha}
+  
 def sha256_file(path):
     h = hashlib.sha256()
     total = path.stat().st_size
@@ -247,7 +266,6 @@ def sha256_file(path):
             prog.update(done)
     prog.update(done, final=True)
     return h.hexdigest()
-
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -376,10 +394,14 @@ def main():
             if not p["sha"]:
                 print(f"  {p['name']}: no sha256 from the server, cannot verify.")
                 continue
+            if is_verified(p["dest"], p["sha"]):        # verify file integrity
+              print(f"   {p['name']}: already verified, skipped")
+              continue
             print(f"  checking sha256 of {p['name']} ...")
             got = sha256_file(p["dest"])
             if got == p["sha"]:
                 print("  sha256 OK")
+                mark_verified(p["dest"], p["sha"])
             else:
                 print(f"  sha256 MISMATCH: got {got}, expected {p['sha']}")
                 print(f"  Delete {p['dest']} and run again.")
