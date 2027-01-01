@@ -39,6 +39,9 @@ start it with `gdx serve`.
 - **Max tokens**: empty = no limit (the context size is the limit).
 - **System prompt**: optional, sent first in every request.
 - **Tools**: switch each tool on or off. Tool calls show up as cards with the arguments and the result.
+- **Run** (on a finished HTML code block): opens the page the model wrote in a sandboxed frame below the code, so a game or
+  demo it made runs right in the chat. The frame has scripts but no access to this app or its storage; pages that load a
+  library from a CDN need the internet.
 - **Clear chat**: forget the conversation. The chat and settings are kept in the browser (localStorage).
 - **Status bar**: model file and context size (from `/props`), live generation speed (tok/s), prompt
   speed, draft acceptance of the Leader (accepted/drafted), and how much of the context is in use.
