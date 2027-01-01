@@ -30,9 +30,11 @@ EXE = ".exe" if os.name == "nt" else ""
 # how the user types the command in the repo folder (PowerShell does not run .\gdx without the .\)
 GDX_CMD = ".\\gdx" if os.name == "nt" else "./gdx"
 LLAMA = G / "llama.cpp"  # patched checkout made by tools/setup_llama.sh / .bat
-# prebuilt Windows package (llama-server with the GDX patch, CUDA 13 runtime, portable CPU code)
-PREBUILT_URL = os.environ.get("GDX_PREBUILT_URL",
-                              "https://github.com/nathanpi8/gdx/releases/download/v0.1.0/gdx-llama-win-x64-cuda13.zip")
+# prebuilt Windows package (llama-server with the GDX patch, CUDA 13 runtime, portable CPU code).
+# Newest first: v0.2.0 adds learned eviction; v0.1.0 (no eviction) is the fallback until v0.2.0 is published.
+PREBUILT_URLS = ([os.environ["GDX_PREBUILT_URL"]] if os.environ.get("GDX_PREBUILT_URL") else
+                 [f"https://github.com/nathanpi8/gdx/releases/download/{v}/gdx-llama-win-x64-cuda13.zip"
+                  for v in ("v0.2.0", "v0.1.0")])
 PREBUILT_MARK = LLAMA / "build" / "bin" / "GDX_PREBUILT.txt"
 MIN_DRIVER_PREBUILT = 580
 
@@ -437,6 +439,10 @@ def main(argv=None):
             a.evict = False
         elif not evictor_ok():
             a.evict = False
+        elif PREBUILT_MARK.exists() and "learned-eviction" not in PREBUILT_MARK.read_text(errors="ignore"):
+            log(f"this prebuilt server has no learned eviction (made before it): learned eviction off. "
+                f"Update it: delete {PREBUILT_MARK.parent} and run gdx setup --prebuilt (or gdx setup --source)")
+            a.evict = False
         else:
             os.environ["GOLDI_EVICT"] = str(EVICTOR)
             os.environ["GOLDI_EVICT_LOW"] = str(a.evict_low)
@@ -540,14 +546,21 @@ def have_toolchain():
 
 def setup_prebuilt():
     """Download the prebuilt Windows package into llama.cpp/build/bin."""
-    import urllib.request, zipfile
+    import urllib.request, urllib.error, zipfile
     dest = LLAMA / "build" / "bin"
     dest.mkdir(parents=True, exist_ok=True)
     zpath = LLAMA / "gdx-prebuilt.zip"
-    log(f"downloading the prebuilt server package (~530 MB): {PREBUILT_URL}")
     try:
-        with urllib.request.urlopen(urllib.request.Request(PREBUILT_URL, headers={"User-Agent": "gdx-setup/1.0"}), timeout=60) as r, \
-                open(zpath, "wb") as f:
+        for i, url in enumerate(PREBUILT_URLS):
+            try:
+                r = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "gdx-setup/1.0"}), timeout=60)
+                break
+            except urllib.error.HTTPError as e:
+                if e.code != 404 or i == len(PREBUILT_URLS) - 1:
+                    raise
+                log(f"not published yet: {url} - trying the previous package")
+        log(f"downloading the prebuilt server package (~530 MB): {url}")
+        with r, open(zpath, "wb") as f:
             total = int(r.headers.get("Content-Length") or 0)
             done = 0
             while True:

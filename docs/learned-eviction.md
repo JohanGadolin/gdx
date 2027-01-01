@@ -19,6 +19,8 @@ gdx serve --evict
   get it from the GDX repo on Hugging Face (gpuslayer/GDX-Qwen3-30B-A3B, next to the Leader) and check its sha256
   (28c7d5ef...b37fd, also checked at start-up). The Leader file and its hash do not change.
 - If the file is missing or its hash is wrong, GDX says so and runs with the default eviction (ClassLRU).
+- The server needs the learned-eviction patch. A source build (`gdx setup --source`) has it. The prebuilt Windows
+  package has it from release v0.2.0 on; with the older v0.1.0 package GDX says so and runs without learned eviction.
 - The auto cache size takes 32 MiB less with `--evict`. Measured: 18.1 MiB of weights on the GPU, the compute buffer
   stays the same (212.29 MiB with and without).
 - Output is unchanged: eviction only decides which expert copies stay in VRAM, never what the model computes.
