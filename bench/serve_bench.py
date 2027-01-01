@@ -2,6 +2,9 @@
 
 Usage: python serve_bench.py <label> -- <extra llama-server args...>
 Appends one JSON line per run to bench/serve_results.jsonl.
+Env GOLDI_LONG=N (gdx bench --long): also a long-context case, N tokens of the repo's own text (docs, gdx.py, patches)
+as the prompt: time to first token, then decode speed with that context (fresh, and again with the prompt reused).
+The server needs -c of at least N + 512.
 """
 import json, os, subprocess, sys, time, threading, urllib.request
 from pathlib import Path
@@ -21,6 +24,38 @@ def fmt(user):
     if THINK:  # thinking mode: the model writes its own <think> block
         return f"<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n"
     return f"<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+
+LONG = int(os.environ.get("GOLDI_LONG") or 0)
+LONG_PREDICT = 256
+LONG_QUESTION = "Summarize the text above in detail: what each part is about and how the parts relate."
+
+def long_text():
+    """The repo's own text, the same on every machine with the same GDX version: docs, gdx.py, the patches."""
+    files = sorted((G / "docs").glob("*.md")) + [G / "gdx.py"] + sorted((G / "patches").glob("*.patch"))
+    return "".join(f"\n\n===== {f.name} =====\n\n" + f.read_text(encoding="utf-8", errors="ignore") for f in files if f.exists())
+
+def long_case(n):
+    """Time to first token and decode tok/s with n tokens of context. Returns a dict for the summary."""
+    import hashlib
+    toks = post("/tokenize", {"content": long_text(), "add_special": False, "parse_special": False})["tokens"][:n]
+    out = {"ctx_tokens": len(toks), "text_md5": hashlib.md5(json.dumps(toks).encode()).hexdigest()[:12]}
+    user, tail = fmt("\x00").split("\x00")
+    for kind in ("fresh", "reused"):
+        # fresh: a new first line, so no cached prefix is reused: the whole prompt is processed (time to first token)
+        # reused: the same prompt again, only the decode is timed, with the expert cache warm
+        head = user + (f"Run {time.time():.0f}.\n" if kind == "fresh" else "")
+        if kind == "fresh":
+            first = head
+        r = post("/completion", {"prompt": [first] + toks + ["\n\n=====\n\n" + LONG_QUESTION + tail], "n_predict": LONG_PREDICT,
+                                 "temperature": 0, "cache_prompt": True, "ignore_eos": True}, timeout=3600)
+        t = r["timings"]
+        if kind == "fresh":
+            out["ttft_s"] = round(t["prompt_ms"] / 1000, 2)
+            out["prompt_tok_s"] = round(t["prompt_per_second"], 1)
+        out[f"decode_tok_s_{kind}"] = round(t["predicted_per_second"], 2)
+        if t.get("draft_n"):
+            out[f"draft_accept_{kind}"] = round(t["draft_n_accepted"] / max(1, t["draft_n"]), 3)
+    return out
 
 PROMPTS = {
     "code": "Write a Python module that implements an LRU cache class with get, put and a capacity, plus pytest unit tests for it.",
@@ -85,11 +120,14 @@ def main():
                 res.append(row)
             rows[name] = res
         tg = [x["predicted_per_second"] for v in rows.values() for x in v]
+        long = long_case(LONG) if LONG > 0 else None
         summary = {"label": label, "think": THINK, "args": extra, "load_s": round(load_s, 1), "peak_vram_mib": peak[0],
                    "tg_mean": round(sum(tg) / len(tg), 2),
                    "tg_by_prompt": {k: round(sum(x["predicted_per_second"] for x in v) / len(v), 2) for k, v in rows.items()},
                    "runs": rows}
         acc = [(x["draft_n"], x["draft_n_accepted"]) for v in rows.values() for x in v if x.get("draft_n")]
+        if long:
+            summary["long"] = long
         if acc:
             summary["draft_accept_rate"] = round(sum(a for _, a in acc) / max(1, sum(d for d, _ in acc)), 3)
         with open(G / "bench" / "serve_results.jsonl", "a") as f:

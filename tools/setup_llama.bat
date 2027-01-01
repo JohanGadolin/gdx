@@ -47,10 +47,16 @@ git -C "%DIR%" apply "%PATCH%" || exit /b 1
 echo Patch applied: %PATCH%
 goto build
 :try_delta
-rem a tree with the GDX patch from before learned eviction: add only the learned-eviction part
-git -C "%DIR%" apply --check "%ROOT%\patches\learned-eviction.patch" || goto bad_tree
+rem a tree with the GDX patch from before learned eviction: add the learned-eviction part, then the flash-attention part
+git -C "%DIR%" apply --check "%ROOT%\patches\learned-eviction.patch" >nul 2>nul
+if errorlevel 1 goto try_delta_fa
 git -C "%DIR%" apply "%ROOT%\patches\learned-eviction.patch" || exit /b 1
 echo Patch updated (learned eviction added)
+:try_delta_fa
+rem a tree with the v0.2.0 GDX patch: add only the flash-attention change for q8_0 KV (long context)
+git -C "%DIR%" apply --check "%ROOT%\patches\fa-tile-q8.patch" || goto bad_tree
+git -C "%DIR%" apply "%ROOT%\patches\fa-tile-q8.patch" || exit /b 1
+echo Patch updated (flash attention reads q8_0 KV in place)
 goto build
 :patched
 echo Patch already applied

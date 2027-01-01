@@ -15,6 +15,7 @@ ROOT="$(cd "$HERE/.." && pwd)"
 DIR="$ROOT/llama.cpp"
 PATCH="$ROOT/patches/llama.cpp-gdx.patch"
 DELTA="$ROOT/patches/learned-eviction.patch"  # the same change for a tree that has the older GDX patch
+DELTA_FA="$ROOT/patches/fa-tile-q8.patch"     # the last part of the GDX patch, for a tree with the v0.2.0 patch
 REPO="$(awk '$1 == "repo" { print $2 }' "$ROOT/patches/UPSTREAM")"
 COMMIT="$(awk '$1 == "commit" { print $2 }' "$ROOT/patches/UPSTREAM")"
 REPO="${GOLDI_LLAMA_REPO:-$REPO}"
@@ -53,6 +54,12 @@ elif git -C "$DIR" apply --check "$DELTA" 2>/dev/null; then
     # a tree with the GDX patch from before learned eviction: add only the learned-eviction part
     git -C "$DIR" apply "$DELTA"
     echo "Patch updated (learned eviction added): $DELTA"
+    git -C "$DIR" apply "$DELTA_FA"
+    echo "Patch updated (flash attention reads q8_0 KV in place): $DELTA_FA"
+elif git -C "$DIR" apply --check "$DELTA_FA" 2>/dev/null; then
+    # a tree with the v0.2.0 GDX patch: add only the flash-attention change for q8_0 KV (long context)
+    git -C "$DIR" apply "$DELTA_FA"
+    echo "Patch updated (flash attention reads q8_0 KV in place): $DELTA_FA"
 else
     echo "error: the patch does not apply to $DIR (local changes?)." >&2
     echo "       Delete the llama.cpp folder and run this script again." >&2
