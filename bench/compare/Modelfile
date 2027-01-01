@@ -1,0 +1,7 @@
+# Ollama model for the speed comparison: the same GGUF file GDX uses.
+# Ollama reads FROM as a model name unless it finds the file, so write the full path to your models/ folder:
+#   FROM C:/path/to/gdx/models/Qwen3-30B-A3B-UD-Q3_K_XL.gguf
+# Create:  ollama create gdx-compare-q3 -f bench/compare/Modelfile   (copies about 13.8 GB into the Ollama models folder)
+# Remove:  ollama rm gdx-compare-q3
+FROM /path/to/gdx/models/Qwen3-30B-A3B-UD-Q3_K_XL.gguf
+PARAMETER stop "<|im_end|>"

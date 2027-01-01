@@ -11,6 +11,7 @@ Measurements were made from 2026-12-29 to 2026-12-31.
 - **Speed.** Qwen3-30B-A3B runs at about **94 tok/s** for one user on an RTX 3050 8 GB
   (default setup, short context, mean of three runs 93.5, best 95.0). Stock llama.cpp on the same PC
   gives 24 tok/s (static layer split) or 47.5 tok/s (its MoE expert cache).
+  With the same Q3 model file (2027-01-01): GDX 97.5 tok/s, stock llama.cpp at its best setting 55.5, Ollama 33.6 (Section 3.2).
 - **Sustained speed.** A generation run of 931k tokens averaged 92.5 tok/s. The quality evals
   (about 900 prompts, long answers) averaged 94.0 tok/s.
 - **Quality.** On five benchmarks the default setup (Q3 weights, 6 experts) scores within noise of the
@@ -146,6 +147,40 @@ speed benchmark (0.71). Math and code answers are easier to predict.
 
 The stock rows use the release build of llama.cpp b13793. The Q3 and 6-expert stock rows show how much of the gain
 comes from the model setup alone (about 47.5 -> 58.6). The rest comes from the GDX engine changes and the Leader.
+
+**Same model file, current releases (2027-01-01).** Script: `bench/compare/compare.py` (see `bench/compare/README.md`).
+All engines got the same UD-Q3_K_XL file (13.8 GB), the same 3 prompts in the same no-think chat format,
+2 runs per prompt, up to 512 generated tokens, greedy, prompt cache off, one warm-up request. The number is decode tok/s
+as reported by each engine. Same session, desktop idle (about 470 MiB of VRAM in use before each run).
+Stock engines use the model's default 8 experts per token unless the row says otherwise. We tried several settings for each
+engine and show all of them, so the comparison is fair to them.
+
+| Engine and settings | Experts | tok/s | code / prose / list |
+|---|---:|---:|---|
+| **GDX default** (`gdx bench`, cache 5541 MiB auto, Leader, 1 draft), 3 runs | 6 | **97.5** (96.4 / 96.7 / 99.5) | 93.6-98.8 / 95.2-96.9 / 100.1-102.7 |
+| llama.cpp b13793, `-ngl 99 -fa on -cmoe --moe-cache-fit` (its MoE expert cache, sized automatically) | 8 | **55.5** | 49.6 / 57.5 / 59.4 |
+| llama.cpp b13793, `-cmoe --moe-cache-mib 5600 -t 8` | 8 | 54.8 | 48.7 / 56.6 / 59.2 |
+| llama.cpp b13793, `-cmoe --moe-cache-mib 5184 -t 8` | 8 | 52.5 | 45.8 / 54.7 / 56.9 |
+| llama.cpp b13793, `-ngl 99 -fa on --n-cpu-moe 26 -t 12` (best static split) | 8 | 37.6 | 36.0 / 38.0 / 38.7 |
+| llama.cpp b13793, `--n-cpu-moe 26`, `-t 6` / `-t 8` / `-t 16` | 8 | 36.2 / 36.6 / 34.8 | - |
+| llama.cpp b13793, `--n-cpu-moe 25 / 28 / 30 / 32` (`-t 12` for 25, else `-t 8`) | 8 | 35.8 / 34.6 / 31.1 / 30.9 | - |
+| llama.cpp b13793, best flags + public EAGLE-3 head (AngelSlim/Qwen3-a3B_eagle3, BF16) | 8 | 45.1 | 48.8 / 45.3 / 41.2 |
+| llama.cpp b13793, best flags, `--override-kv qwen3moe.expert_used_count=int:6` | 6 | 65.8 | 60.4 / 67.3 / 69.7 |
+| Ollama 0.40.26, default (GGUF imported with a Modelfile; `ollama ps`: 55% CPU / 45% GPU) | 8 | **33.6** | 33.6 / 33.7 / 33.5 |
+| Ollama, `num_thread` 8 | 8 | 33.2 | - |
+| Ollama, `num_gpu` 20 / 24 / 28 layers | 8 | 20.2 / 23.4 / 27.4 | - |
+
+Notes:
+
+- The best stock llama.cpp setting was its own MoE expert cache with `--moe-cache-fit`. GDX is 1.76x faster at the model
+  default (8 experts against GDX's 6), and 1.48x faster when stock llama.cpp also uses 6 experts.
+- The public EAGLE-3 head made stock llama.cpp slower on this PC (45.1 against 55.5). Its VRAM comes out of the expert cache.
+  We did not record its accept rate.
+- Ollama was used as installed, with its default server settings. We did not change its server environment (for example flash attention).
+  It chose a 55% CPU / 45% GPU split. Setting `num_gpu` by hand was slower than its automatic choice.
+- Answers stop at the end-of-text token, so the prose and list answers have different lengths per engine
+  (code: 512 tokens everywhere; prose 194-266; list 103-116). The code prompt gives the cleanest like-for-like number.
+- Single runs (2 requests per prompt) except GDX. Run-to-run drift is a few percent.
 
 ### 3.3 Improvement ladder (short)
 
