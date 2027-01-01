@@ -134,7 +134,7 @@ q8_0 KV for more cache (slower), larger ubatch, GPU-side sampling.
 |---|---|---|
 | UD-Q3_K_XL weights instead of Q4_K_M | Lossy | With top-6: 89.6% same top token as Q4_K_M top-8, mean KLD 0.073, PPL 3.893 vs 3.903 |
 | 6 experts instead of 8 | Lossy | Included in the line above |
-| q8_0 KV (`--kv q8`, optional, off by default) | Lossy | Greedy output changes slightly |
+| q8_0 KV (`--kv q8`; automatic above `--ctx 16384`) | Lossy | Greedy output changes slightly |
 | Expert cache, pinned RAM, in-graph lookup | Lossless | Same weights, other location |
 | Kernels (warp MMVQ, channel-fast order) | Lossless | KLD unchanged |
 | Copy split | Lossless | Same greedy output hash on/off |

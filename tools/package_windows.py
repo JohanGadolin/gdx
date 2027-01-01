@@ -48,7 +48,7 @@ def main():
     info = (f"GDX prebuilt llama-server\n"
             f"built: {datetime.date.today().isoformat()}\n"
             f"llama.cpp commit: {commit} + patches/llama.cpp-gdx.patch\n"
-            f"features: learned-eviction\n"
+            f"features: learned-eviction fa-tile-q8\n"
             f"CUDA runtime: {major} (needs NVIDIA driver 580 or newer)\n"
             f"GPU types: {cache_val('CMAKE_CUDA_ARCHITECTURES')}\n"
             f"portable CPU code (GGML_NATIVE): {cache_val('GGML_NATIVE')}\n"

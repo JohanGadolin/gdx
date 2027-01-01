@@ -1,0 +1,74 @@
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cu b/ggml/src/ggml-cuda/fattn-tile.cu
+index b9617e9..adfc189 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cu
++++ b/ggml/src/ggml-cuda/fattn-tile.cu
+@@ -78,6 +78,15 @@ static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_con
+ // The kernel reads K and V as they are if it is compiled for their types and Q has few columns per KV head,
+ // otherwise they are converted to FP16 on the host.
+ // Quantized data is read in whole blocks. Sparse attention is only implemented for FP16 data.
++// GDX: the tile kernel reads q8_0/q4_0 K/V in place for the verify batch of the Leader (token + draft) at head size 128.
++// Before Ada the default kernel is MMA, which converts the whole quantized K/V to f16 on every call: RTX 3050, Qwen3-30B-A3B,
++// q8_0 KV, 28k tokens of context: 27 -> 40 tok/s. On by default before Ada (measured there), env GOLDI_FA_TILEQ=0/1 overrides
++// (Ada and newer take the vec kernel for these batches, not measured against this).
++bool ggml_cuda_fattn_goldi_tileq(const int cc) {
++    static const int env = [] { const char * e = getenv("GOLDI_FA_TILEQ"); return e != nullptr ? atoi(e) : -1; }();
++    return env >= 0 ? env != 0 : GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_ADA_LOVELACE;
++}
++
+ bool ggml_cuda_flash_attn_ext_tile_can_use_quant(const int cc, const ggml_tensor * dst) {
+     const ggml_tensor * K = dst->src[1];
+     const ggml_tensor * V = dst->src[2];
+@@ -92,6 +101,11 @@ bool ggml_cuda_flash_attn_ext_tile_can_use_quant(const int cc, const ggml_tensor
+     return !ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, K->ne[0], V->ne[0]);
+ #else
+     // with Turing tensor cores the kernel is compiled for quantized K/V only with an indexed bias, see flash_attn_tile
++    // GDX: quantized K/V read in place for up to 16 Q columns (Q heads per KV head x tokens) at head size 128
++    const ggml_tensor * Q = dst->src[0];
++    if (ggml_cuda_fattn_goldi_tileq(cc) && K->ne[0] == 128 && V->ne[0] == 128 && dst->src[5] == nullptr && Q->ne[1]*(Q->ne[2]/K->ne[2]) <= 16) {
++        return true;
++    }
+     return !turing_mma_available(cc) || ggml_flash_attn_ext_bias_is_indexed(dst);
+ #endif // GGML_USE_HIP
+ }
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index b3a9a02..5b10d95 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -859,7 +859,9 @@ static __global__ void flash_attn_tile(
+     }
+ #endif // VOLTA_MMA_AVAILABLE
+ #ifdef TURING_MMA_AVAILABLE
+-    if constexpr ((type_K != GGML_TYPE_F16 || type_V != GGML_TYPE_F16) && !bias_indexed) {
++    // GDX: quantized K/V read in place for few Q columns at head size 128 (the verify batch, GOLDI_FA_TILEQ)
++    if constexpr ((type_K != GGML_TYPE_F16 || type_V != GGML_TYPE_F16) && !bias_indexed &&
++            !(DKQ == 128 && DV == 128 && ncols1*ncols2 <= 16 && !use_kv_rows)) {
+         NO_DEVICE_CODE;
+         return;
+     }
+@@ -1410,6 +1412,9 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor
+ // Whether the tile kernel reads the K/V data as it is, otherwise the data is converted to FP16 on the host.
+ bool ggml_cuda_flash_attn_ext_tile_can_use_quant(const int cc, const ggml_tensor * dst);
+ 
++// GDX: whether the tile kernel reads quantized K/V in place for few Q columns on Turing and newer (GOLDI_FA_TILEQ)
++bool ggml_cuda_fattn_goldi_tileq(const int cc);
++
+ // Whether the tile kernel for quantized K/V data is preferred over the other kernels.
+ bool ggml_cuda_flash_attn_ext_tile_shall_use_quant(const int cc, const ggml_tensor * dst);
+ 
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 0ab0843..cab22fc 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -1098,6 +1098,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+ 
+     // If Turing tensor cores are available, use them:
+     if (turing_mma_available(cc)) {
++        // GDX: the tile kernel reads quantized K/V in place for the verify batch (1-2 tokens), once per KV head; the MMA kernel
++        // converts the whole K/V to f16 on every call, the vec kernel reads K/V once per Q head (see ggml_cuda_fattn_goldi_tileq)
++        if ((ggml_is_quantized(K->type) || ggml_is_quantized(V->type)) && Q->ne[1] <= 2 && gqa_opt_applies && !bias_indexed &&
++                ggml_cuda_flash_attn_ext_tile_can_use_quant(cc, dst)) {
++            return BEST_FATTN_KERNEL_TILE;
++        }
+         if (can_use_vector_kernel) {
+             const bool quantized = ggml_is_quantized(K->type) || ggml_is_quantized(V->type);
+ 

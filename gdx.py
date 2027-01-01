@@ -10,12 +10,14 @@ Commands (.\\gdx on Windows, ./gdx on Linux, or `pip install -e .` for `gdx` on 
   gdx serve [flags]          serve the best setup -> http://127.0.0.1:8089 (OpenAI API under /v1); plain `gdx [flags]` too
   gdx bench LABEL [flags]    speed bench, logged to bench/serve_results.jsonl
   gdx bench --share          speed bench + a result file and a markdown block to paste in a GitHub issue
+  gdx bench --share --long   the same plus a 16k-token long-context case (time to first token, decode tok/s) at --ctx 32768
   gdx chat [flags]           server + web chat on http://127.0.0.1:8090 (opens the browser)
   gdx eval fetch|run|report  task evals (bench/evals/run_evals.py)
 
 Serve flags (all are start-up switches; unknown flags go to llama-server), for example:
   gdx serve --ctx 16384      more context (KV takes VRAM from the expert cache: a bit slower)
-  gdx serve --kv q8          KV cache in q8_0: about half the VRAM per token (greedy output changes slightly)
+  gdx serve --kv q8          KV cache in q8_0: about half the VRAM per token (greedy output changes slightly);
+                             the default (--kv auto) takes q8 above --ctx 16384
   gdx serve --leader none    no draft head (slower)
   gdx serve --dry-run        print the command only
   gdx serve -h               all flags
@@ -80,6 +82,21 @@ LEADER_MIB = 300          # Leader weights + its compute buffer at --spec-draft-
 LEADER_KV_PER_TOKEN = 2048  # bytes: one decoder layer, f16
 BASE_CTX = 4096
 MIN_CACHE_MIB = 1024
+# --kv auto: q8_0 KV above this context. RTX 3050, --ctx 32768: f16 KV (3 GiB) leaves a 2.8 GB expert cache, 47 tok/s at 1k
+# tokens and 30 at 28k; q8_0 keeps 4.1 GB: 69-72 at 1k and 27 at 28k, 40 at 28k with the fa-tile-q8 patch
+KV_Q8_ABOVE_CTX = 16384
+LONG_TOKENS = 16000  # gdx bench --long: tokens of context
+LONG_CTX = 32768     # and the context it raises --ctx to (the long-context setup a user would run)
+
+# prompt batch (llama.cpp ubatch). A prompt copies the experts that are not in the cache over PCIe once per ubatch, so a
+# larger ubatch reads a long prompt much faster (RTX 3050, 16k tokens: 39-67 s at 512, 15-19 s at 4096). Its compute buffer
+# grows (measured: 260 MiB at 512, 935 MiB at 4096), and the reserve grows with it so the driver does not spill. During
+# generation llama.cpp lends that buffer to the expert cache (it moves layers of the cache into it for ubatches of up to
+# 31 tokens), so the decode speed stays. The largest of 4096/2048/1024 that is at most the context and whose extra buffer
+# is at most half of the cache; -ub N on the command line is kept (and counted in the reserve).
+UBATCH_BASE = 512           # llama.cpp default, what RESERVE_LEADER_MIB was measured with
+UBATCH_MAX = 4096
+COMPUTE_MIB_PER_UB_TOKEN = 0.19  # compute buffer growth per ubatch token above 512 (Qwen3-30B-A3B: +675 MiB at 4096)
 
 
 def log(msg):
@@ -219,8 +236,43 @@ def parallel_slots(extra):
     return n
 
 
-def auto_cache_mib(meta, leader, ctx, kv, tuned, quiet=False, evict=False):
+def ubatch_extra_mib(ub):
+    """Compute buffer VRAM that an ubatch of ub tokens needs beyond the llama.cpp default of 512."""
+    return int(max(0, ub - UBATCH_BASE) * COMPUTE_MIB_PER_UB_TOKEN)
+
+
+def user_ubatch(extra):
+    """The -ub / --ubatch-size given in the extra llama-server flags, else None."""
+    for i, x in enumerate(extra):
+        v = None
+        if x in ("-ub", "--ubatch-size") and i + 1 < len(extra):
+            v = extra[i + 1]
+        elif x.startswith("--ubatch-size="):
+            v = x.split("=", 1)[1]
+        if v is not None:
+            try:
+                return int(v)
+            except ValueError:
+                pass
+    return None
+
+
+def pick_ubatch(meta, leader, ctx, kv, tuned, evict, extra):
+    """(ubatch, given by the user): see UBATCH_MAX."""
+    ub = user_ubatch(extra)
+    if ub is not None:
+        return ub, True
+    room = auto_cache_mib(meta, leader, ctx, kv, tuned, quiet=True, evict=evict, ubatch=UBATCH_BASE)
+    ub = UBATCH_MAX
+    while ub > UBATCH_BASE and (ub > ctx or ubatch_extra_mib(ub) > room / 2):
+        ub //= 2
+    return ub, False
+
+
+def auto_cache_mib(meta, leader, ctx, kv, tuned, quiet=False, evict=False, ubatch=UBATCH_BASE):
     reserve = tuned["reserve_mib"] if tuned else RESERVE_LEADER_MIB
+    # the prompt batch: its compute buffer beyond the one the reserve was measured with (tune measures with its own ubatch)
+    reserve += ubatch_extra_mib(ubatch) - ubatch_extra_mib(tuned.get("ubatch", UBATCH_BASE) if tuned else UBATCH_BASE)
     if not leader:
         reserve -= LEADER_MIB
     if evict:
@@ -255,6 +307,9 @@ def server_args(a, model, leader, cache_mib, draft):
            "--moe-cache-cpu-share", str(a.cpu_share), "--cache-ram", "0"]
     if a.kv == "q8":
         gen += ["-ctk", "q8_0", "-ctv", "q8_0"]
+    ub = getattr(a, "ubatch", UBATCH_BASE)
+    if ub != UBATCH_BASE and not getattr(a, "ubatch_given", False):
+        gen += ["-ub", str(ub), "-b", str(max(2048, ub))]  # the batch (-b) caps the ubatch
     if not a.no_pin:
         gen += ["-lm", "none"]  # pinned experts: cache lookup and expert copies run inside the CUDA graph
     if a.experts != 8:
@@ -269,11 +324,13 @@ def server_args(a, model, leader, cache_mib, draft):
     return gen
 
 
-def bench_run(label, model, gen, think=False):
+def bench_run(label, model, gen, think=False, long=0):
     """Run bench/serve_bench.py; return its summary dict, or None when the server failed (e.g. out of VRAM)."""
     env = dict(os.environ, GOLDI_MODEL=str(model), GOLDI_SERVER=str(SERVER))
     if think:
         env["GOLDI_THINK"] = "1"
+    if long:
+        env["GOLDI_LONG"] = str(long)  # serve_bench.py: also a long-context case with this many tokens
     cmd = [sys.executable, str(G / "bench" / "serve_bench.py"), label, "--"] + gen
     p = subprocess.run(cmd, env=env, cwd=str(G / "bench"), capture_output=True, text=True)
     if p.returncode != 0:
@@ -354,7 +411,7 @@ def share_result(a, model, r, gpu_start, extra):
         "model_bytes": size,
         "model_is_reference_file": (size == ref) if ref else None,  # size check; no hash (hashing 14 GB takes minutes)
         "settings": {"experts": a.experts, "leader": a.leader, "draft": a.draft if a.leader != "none" else 0,
-                     "ctx": a.ctx, "kv": a.kv, "cache_mib": a.cache_mib, "ngram": a.ngram, "think": a.think,
+                     "ctx": a.ctx, "kv": a.kv, "cache_mib": a.cache_mib, "ubatch": getattr(a, "ubatch", None), "ngram": a.ngram, "think": a.think,
                      "learned_eviction": bool(os.environ.get("GOLDI_EVICT")),  # set by gdx when learned eviction is on
                      "extra_flags": [x for x in extra if x.startswith("-")]},  # flag names only: values can hold paths
         "tok_s_avg": r["tg_mean"],
@@ -362,6 +419,7 @@ def share_result(a, model, r, gpu_start, extra):
         "draft_accept": r.get("draft_accept_rate"),
         "peak_vram_mib": r.get("peak_vram_mib"),
         "tokens_per_run": 512,
+        "long": r.get("long"),  # gdx bench --long: ctx_tokens, ttft_s, prompt_tok_s, decode_tok_s_fresh / _reused
         "runs_per_prompt": 2,
     }
 
@@ -379,11 +437,14 @@ def share_markdown(s):
         ("GDX", f"{s['gdx_version']} ({s['gdx_commit'] or 'no git commit'}), server: {s['server']}"),
         ("Model", f"{s['model_file']} ({s['model_bytes']} bytes{ref})"),
         ("Settings", f"{st['experts']} experts, Leader {st['leader']}, {st['draft']} draft, ctx {st['ctx']} {st['kv']} KV, "
-                     f"expert cache {st['cache_mib']} MiB{', learned eviction' if st.get('learned_eviction') else ''}"
+                     f"expert cache {st['cache_mib']} MiB, prompt batch {st.get('ubatch')}{', learned eviction' if st.get('learned_eviction') else ''}"
                      f"{', thinking' if st['think'] else ''}{flags}"),
         ("**tok/s, average**", f"**{s['tok_s_avg']:.1f}**"),
         ("tok/s by prompt", by_prompt),
         ("Draft accept", accept),
+    ] + ([("**Long context**", f"{s['long']['ctx_tokens']} tokens: first token after **{s['long']['ttft_s']} s** "
+                                f"({s['long']['prompt_tok_s']} tok/s prompt), then **{s['long']['decode_tok_s_fresh']} tok/s** "
+                                f"({s['long']['decode_tok_s_reused']} tok/s with the prompt reused)")] if s.get("long") else []) + [
         ("Date", s["date"]),
     ]
     out = ["### GDX benchmark result", "", "| Item | Value |", "|---|---|"] + [f"| {k} | {v} |" for k, v in rows]
@@ -469,7 +530,8 @@ def check(a, model, leader):
             print("            WARN: RAM is tight for pinned experts: gdx will use --no-pin (slower)")
         if g:
             tuned = load_tuned()
-            print(f"Cache     : {auto_cache_mib(meta, leader, a.ctx, a.kv, tuned, quiet=True)} MiB at the current free VRAM"
+            ub, _ = pick_ubatch(meta, leader, a.ctx, a.kv, tuned, False, [])
+            print(f"Cache     : {auto_cache_mib(meta, leader, a.ctx, a.kv, tuned, quiet=True, ubatch=ub)} MiB at the current free VRAM, prompt batch {ub}"
                   + (f" (tuned: reserve {tuned['reserve_mib']} MiB, draft {tuned['draft']}, {tuned['tok_s']} tok/s)" if tuned else f" (not tuned: run {GDX_CMD} tune)"))
     print("Result    : " + ("OK, this machine can run GDX" if ok else "NOT READY, see above"))
     return ok
@@ -483,8 +545,10 @@ def tune(a, model, leader):
     meta = model_meta(model)
     free = free_vram_mib()
     # sweep the cache upward from a safe size; stop at the first failure or sharp drop (driver spill)
-    hi = min(meta["experts_mib"], free - 1200)
-    cache = max(MIN_CACHE_MIB, min(hi, free - 2600))
+    # the prompt batch that serve picks; its compute buffer is measured into the reserve saved below
+    a.ubatch, a.ubatch_given = pick_ubatch(meta, leader, a.ctx, a.kv, None, False, [])
+    hi = min(meta["experts_mib"], free - 1200 - ubatch_extra_mib(a.ubatch))
+    cache = max(MIN_CACHE_MIB, min(hi, free - 2600 - ubatch_extra_mib(a.ubatch)))
     step = 256
     log(f"tune: {free} MiB free; cache sweep from {cache} MiB in {step} MiB steps, then drafts 1-3. One run takes about 1-2 min.")
     log("tune: keep other GPU programs closed while it runs")
@@ -522,6 +586,7 @@ def tune(a, model, leader):
     g = gpu_info()
     out = {"gpu": g["name"], "vram_total_mib": g["total"], "free_at_tune_mib": free,
            "reserve_mib": free - best_c + 128,  # 128 MiB margin: the spill point is sharp
+           "ubatch": a.ubatch,
            "draft": best_d, "tok_s": best_t, "quant": a.quant, "experts": a.experts, "leader": a.leader,
            "date": datetime.datetime.now().isoformat(timespec="minutes"), "runs": runs}
     TUNED.write_text(json.dumps(out, indent=1))
@@ -537,7 +602,8 @@ def main(argv=None):
     ap.add_argument("--leader", choices=LEADERS, default=None, help=f"draft head (default {DEFAULT_LEADER} when its file exists)")
     ap.add_argument("--draft", type=int, default=None, help="drafts per pass with a Leader (default: tuned value, else 1)")
     ap.add_argument("--ctx", type=int, default=BASE_CTX, help=f"context tokens (default {BASE_CTX}); the KV cache takes VRAM from the expert cache")
-    ap.add_argument("--kv", choices=["f16", "q8"], default="f16", help="KV cache type (q8: about half the VRAM; greedy output changes slightly)")
+    ap.add_argument("--kv", choices=["auto", "f16", "q8"], default="auto",
+                    help=f"KV cache type (q8: about half the VRAM; greedy output changes slightly). auto (default): f16 up to --ctx {KV_Q8_ABOVE_CTX}, q8 above")
     ap.add_argument("--cache-mib", type=int, default=None, help="VRAM for the expert cache (default: free VRAM minus a reserve; too large and the driver spills to system RAM and speed halves)")
     ap.add_argument("--cpu-share", type=float, default=0.0, help="share of misses the CPU computes (0 is best with pinned experts)")
     ap.add_argument("--no-pin", action="store_true", help="mmap the experts instead of pinned RAM (slower; automatic when RAM is tight)")
@@ -549,12 +615,23 @@ def main(argv=None):
     ap.add_argument("--tune", action="store_true", help="benchmark cache sizes and draft counts on this machine, save gdx_tuned.json")
     ap.add_argument("--bench", metavar="LABEL", help="run bench/serve_bench.py with this label instead of serving")
     ap.add_argument("--think", action="store_true", help="bench in thinking mode")
+    ap.add_argument("--long", type=int, nargs="?", const=LONG_TOKENS, default=0, metavar="N",
+                    help=f"with bench: also a long-context case, N tokens of context (default {LONG_TOKENS}): time to first token "
+                         f"and decode tok/s; --ctx is raised to {LONG_CTX} if smaller")
     ap.add_argument("--evict", dest="evict", action="store_true", default=None,
                     help=f"learned eviction, on by default: the evictor ({EVICTOR.name}) picks which cached experts to keep (needs the Leader; +3-5%% tok/s, same output)")
     ap.add_argument("--no-evict", dest="evict", action="store_false", help="turn learned eviction off (the cache uses ClassLRU only)")
     ap.add_argument("--evict-low", type=float, default=EVICTOR_LOW, help=argparse.SUPPRESS)
     ap.add_argument("--dry-run", action="store_true")
     a, extra = ap.parse_known_args(argv)
+    if a.long and not a.bench:
+        sys.exit(f"GDX: --long works with the bench only: {GDX_CMD} bench --share --long")
+    if a.long and a.ctx < max(LONG_CTX, a.long + 1024):
+        a.ctx = max(LONG_CTX, a.long + 1024)
+    if a.kv == "auto":
+        a.kv = "q8" if a.ctx > KV_Q8_ABOVE_CTX else "f16"
+        if a.kv == "q8":
+            log(f"--ctx {a.ctx}: KV cache q8_0 (half the VRAM of f16, so the expert cache keeps more; --kv f16 to change)")
     # run the speculative work on the main thread without the queue hand-off (one user: no task waits for it)
     os.environ.setdefault("GOLDI_NO_YIELD", "1")
     # Leader: encoder output read late, refresh rows in the seed pass, all Leader passes one shape (one CUDA graph)
@@ -614,19 +691,27 @@ def main(argv=None):
     if a.draft is None:
         a.draft = tuned["draft"] if tuned else 1
     if a.cache_mib is None:
-        a.cache_mib = auto_cache_mib(meta, leader, a.ctx, a.kv, tuned, evict=a.evict)
+        a.ubatch, a.ubatch_given = pick_ubatch(meta, leader, a.ctx, a.kv, tuned, a.evict, extra)
+        a.cache_mib = auto_cache_mib(meta, leader, a.ctx, a.kv, tuned, evict=a.evict, ubatch=a.ubatch)
+    else:
+        a.ubatch, a.ubatch_given = user_ubatch(extra) or UBATCH_BASE, user_ubatch(extra) is not None
     if a.kv == "q8":
         log("KV cache q8_0: greedy output differs slightly from the f16 KV setup")
+        mark = SERVER.parent / "GDX_PREBUILT.txt"  # the server that runs (GOLDI_SERVER may point to another build)
+        if mark.exists() and "fa-tile-q8" not in mark.read_text(errors="ignore"):
+            # before the fa-tile-q8 patch the verify batch converts the whole q8_0 KV to f16 on every pass (GPUs before RTX 40)
+            log("this prebuilt server converts q8_0 KV on every step: long contexts decode slower than with f16 KV on RTX 20/30 GPUs "
+                "(RTX 3050, 28k tokens: 27 tok/s vs 40 with the patched server: gdx setup --source, or the next prebuilt release)")
     gen = server_args(a, model, leader, a.cache_mib, a.draft) + extra  # unknown flags go straight to llama-server
 
     banner(model, meta, a)
     log(f"quant {a.quant}, experts {a.experts}, leader {a.leader}" + (f" x{a.draft}" if leader else "")
-        + f", ctx {a.ctx}, kv {a.kv}" + (", learned eviction" if a.evict else ""))
+        + f", ctx {a.ctx}, kv {a.kv}, prompt batch {a.ubatch}" + (", learned eviction" if a.evict else ""))
     if a.bench:
         print(" ".join(["serve_bench.py", a.bench, "--"] + gen))
         if a.dry_run:
             return
-        r = bench_run(a.bench, model, gen, a.think)
+        r = bench_run(a.bench, model, gen, a.think, a.long)
         if r is None:
             sys.exit(f"GDX: bench failed, see bench/server_{a.bench}.log")
         print(json.dumps(r))
