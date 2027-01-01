@@ -869,7 +869,7 @@ def install(argv):
         sys.exit(f"GDX: server setup failed (see above). Try: {GDX_CMD} setup --prebuilt")
     globals()["SERVER"] = find_server()
     log("step 2/3: model (13.8 GB) and Leader (100 MB); a stopped download resumes when you run this again")
-    if run([sys.executable, str(G / "tools" / "get_models.py")]) != 0:
+    if run([sys.executable, str(G / "tools" / "get_models.py"), "--verify"]) != 0:
         sys.exit(f"GDX: download failed (see above). Run {GDX_CMD} install again to resume.")
     log("step 3/3: system check")
     try:
