@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gdx"
-version = "0.1.0"
+version = "0.2.0"
 description = "GDX (Goldilox): run a 30B MoE model on an 8 GB NVIDIA GPU at ~94 tok/s"
 readme = "README.md"
 license = "Apache-2.0"
