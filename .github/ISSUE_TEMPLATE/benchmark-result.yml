@@ -1,0 +1,55 @@
+name: Benchmark result
+description: Share your GDX speed (output of `gdx bench --share`) for the community results table.
+title: "[result] <your GPU>"
+labels: ["benchmark"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for sharing a result.
+        1. Close games, browsers and other GPU programs.
+        2. Run `.\gdx bench --share` (Windows) or `./gdx bench --share` (Linux).
+        3. Paste the block it prints below. It has no host name, user name, paths or IP address.
+
+        Results go into [docs/RESULTS.md](https://github.com/nathanpi8/gdx/blob/main/docs/RESULTS.md) by hand. The project does not check them.
+  - type: textarea
+    id: result
+    attributes:
+      label: Result block
+      description: Everything between "copy from here" and "to here". The file is also in bench/share/.
+      placeholder: "### GDX benchmark result ..."
+    validations:
+      required: true
+  - type: dropdown
+    id: machine
+    attributes:
+      label: Machine type
+      options:
+        - Desktop
+        - Laptop
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: display
+    attributes:
+      label: Does this GPU also drive your display?
+      options:
+        - "Yes"
+        - "No"
+        - Not sure
+  - type: input
+    id: pcie
+    attributes:
+      label: PCIe link (optional)
+      description: For example "4.0 x8" or "5.0 x16". GPU-Z or the laptop spec sheet shows it.
+  - type: input
+    id: name
+    attributes:
+      label: Name to show in the table (optional)
+      description: A handle, or leave it empty and we write "community tester".
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes (optional)
+      description: Anything unusual, for example other programs that were open, or flags you changed.

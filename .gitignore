@@ -23,6 +23,8 @@ __pycache__/
 bench/*.log
 bench/serve_results.jsonl
 bench/multiuser_results.jsonl
+bench/share/
+bench/compare/*.log
 bench/evals/data/
 bench/evals/results/*.log
 chat/results/
