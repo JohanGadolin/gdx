@@ -25,7 +25,7 @@ Serve flags (all are start-up switches; unknown flags go to llama-server), for e
 Defaults: Q3 Trailer, 6 experts per token, the v2 Leader with 1 draft per step, expert cache = free VRAM - reserve
 (reserve from gdx_tuned.json when `gdx tune` has run on this GPU). Best measured: 95 tok/s on an RTX 3050 8 GB.
 """
-import argparse, datetime, hashlib, json, os, platform, shutil, subprocess, sys
+import argparse, datetime, hashlib, json, os, platform, shutil, socket, subprocess, sys
 from pathlib import Path
 
 G = Path(__file__).resolve().parent
@@ -199,6 +199,9 @@ def load_tuned():
     if g and t.get("gpu") != g["name"]:
         log(f"gdx_tuned.json is for {t.get('gpu')}, this GPU is {g['name']}: ignored (run: gdx tune)")
         return None
+    if (t.get("reserve_mib") or 0) <= 0:  # saved while another program held the VRAM: the cache would be bigger than the GPU
+        log(f"gdx_tuned.json has an impossible reserve ({t.get('reserve_mib')} MiB): ignored (delete it, or run: gdx tune)")
+        return None
     return t
 
 
@@ -324,8 +327,20 @@ def server_args(a, model, leader, cache_mib, draft):
     return gen
 
 
+BENCH_PORT = 8089  # the port serve_bench.py uses
+
+
+def port_in_use(port):
+    """True when something on this PC already listens on the port."""
+    with socket.socket() as s:
+        s.settimeout(1)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
 def bench_run(label, model, gen, think=False, long=0):
     """Run bench/serve_bench.py; return its summary dict, or None when the server failed (e.g. out of VRAM)."""
+    if port_in_use(BENCH_PORT):  # the bench would time that server, with both of them fighting for VRAM
+        sys.exit(f"GDX: port {BENCH_PORT} is already in use (is gdx chat or gdx serve still running?). Stop it, then run this again.")
     env = dict(os.environ, GOLDI_MODEL=str(model), GOLDI_SERVER=str(SERVER))
     if think:
         env["GOLDI_THINK"] = "1"
@@ -547,6 +562,10 @@ def tune(a, model, leader):
     # sweep the cache upward from a safe size; stop at the first failure or sharp drop (driver spill)
     # the prompt batch that serve picks; its compute buffer is measured into the reserve saved below
     a.ubatch, a.ubatch_given = pick_ubatch(meta, leader, a.ctx, a.kv, None, False, [])
+    need = RESERVE_LEADER_MIB + MIN_CACHE_MIB + ubatch_extra_mib(a.ubatch)
+    if free < need:  # the smallest cache would not fit: every run spills, and the saved reserve could even be negative
+        sys.exit(f"GDX: only {free} MiB of VRAM is free, tune needs {need} MiB. Close other programs that use the GPU "
+                 "(also gdx chat and gdx serve), then run this again.")
     hi = min(meta["experts_mib"], free - 1200 - ubatch_extra_mib(a.ubatch))
     cache = max(MIN_CACHE_MIB, min(hi, free - 2600 - ubatch_extra_mib(a.ubatch)))
     step = 256
