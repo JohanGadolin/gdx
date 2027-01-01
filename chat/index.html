@@ -63,6 +63,10 @@ aside h3:first-child { margin-top: 0; }
 .text pre { background: var(--code); padding: 10px; border-radius: 6px; overflow-x: auto; position: relative; margin: 6px 0; }
 .text pre code { background: none; padding: 0; }
 .text pre .copy { position: absolute; top: 4px; right: 4px; font-size: 11px; padding: 1px 6px; opacity: .7; }
+.text pre .run { position: absolute; top: 4px; right: 56px; font-size: 11px; padding: 1px 6px; }
+.preview { margin: 6px 0 10px; border: 1px solid var(--line, #8884); border-radius: 6px; overflow: hidden; }
+.preview .ph { display: flex; justify-content: space-between; align-items: center; font-size: 12px; padding: 3px 8px; opacity: .8; }
+.preview iframe { display: block; width: 100%; height: 480px; border: 0; background: #fff; }
 details.think { border-left: 3px solid var(--border); padding: 2px 10px; color: var(--muted); }
 details.think summary { cursor: pointer; font-size: 12px; }
 details.think .tt { white-space: pre-wrap; font-size: 13px; margin-top: 4px; max-height: 360px; overflow-y: auto; }
@@ -255,7 +259,11 @@ function md(src) {
     if (i % 2 === 0) { html += mdText(p); return; }
     const nl = p.indexOf("\n");
     const code = nl >= 0 ? p.slice(nl + 1) : p;
-    html += '<pre><button class="copy" type="button">copy</button><code>' + esc(code.replace(/\n$/, "")) + "</code></pre>";
+    const lang = nl >= 0 ? p.slice(0, nl).trim().toLowerCase() : "";
+    // a finished HTML block (not the one still streaming) gets a run button: it opens in a sandboxed frame below
+    const runnable = i < parts.length - 1 && (lang === "html" || /^\s*<(!doctype|html)/i.test(code));
+    html += '<pre>' + (runnable ? '<button class="run" type="button">run</button>' : "") +
+      '<button class="copy" type="button">copy</button><code>' + esc(code.replace(/\n$/, "")) + "</code></pre>";
   });
   return html;
 }
@@ -265,6 +273,22 @@ document.addEventListener("click", (e) => {
     navigator.clipboard && navigator.clipboard.writeText(code);
     e.target.textContent = "copied"; setTimeout(() => (e.target.textContent = "copy"), 1200);
   }
+  if (e.target.classList.contains("run")) {
+    // sandbox without allow-same-origin: the page runs in its own origin and cannot read this app or its storage
+    const pre = e.target.parentElement;
+    let box = pre.nextElementSibling;
+    if (!box || !box.classList.contains("preview")) {
+      box = document.createElement("div");
+      box.className = "preview";
+      box.innerHTML = '<div class="ph"><span>preview (sandboxed)</span><button class="close" type="button">close</button></div><iframe sandbox="allow-scripts"></iframe>';
+      pre.after(box);
+    }
+    const frame = box.querySelector("iframe");
+    frame.srcdoc = pre.querySelector("code").textContent;
+    frame.focus();
+    box.scrollIntoView({behavior: "smooth", block: "nearest"});
+  }
+  if (e.target.classList.contains("close") && e.target.closest(".preview")) e.target.closest(".preview").remove();
 });
 function pretty(s) {
   if (typeof s !== "string") return JSON.stringify(s, null, 2);
