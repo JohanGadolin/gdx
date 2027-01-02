@@ -85,6 +85,7 @@ MIN_CACHE_MIB = 1024
 # --kv auto: q8_0 KV above this context. RTX 3050, --ctx 32768: f16 KV (3 GiB) leaves a 2.8 GB expert cache, 47 tok/s at 1k
 # tokens and 30 at 28k; q8_0 keeps 4.1 GB: 69-72 at 1k and 27 at 28k, 40 at 28k with the fa-tile-q8 patch
 KV_Q8_ABOVE_CTX = 16384
+KV_Q8_ABOVE_CTX_RTX40 = 32768
 LONG_TOKENS = 16000  # gdx bench --long: tokens of context
 LONG_CTX = 32768     # and the context it raises --ctx to (the long-context setup a user would run)
 
@@ -116,6 +117,14 @@ def gpu_info():
     name, total, free, driver = [x.strip() for x in out.splitlines()[0].split(",")]
     return {"name": name, "total": int(total), "free": int(free), "driver": driver}
 
+def compute_cap():
+    """Generation of the first NVIDIA GPU: 7.5 = RTX 20, 8.6 = RTX 30, 8.9 = RTX 40, 12.0 = RTX 50. 0 when unknown."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+                             capture_output=True, text=True).stdout
+        return float(out.splitlines()[0])
+    except (OSError, ValueError, IndexError):
+        return 0.0
 
 def free_vram_mib():
     g = gpu_info()
@@ -648,7 +657,10 @@ def main(argv=None):
     if a.long and a.ctx < max(LONG_CTX, a.long + 1024):
         a.ctx = max(LONG_CTX, a.long + 1024)
     if a.kv == "auto":
-        a.kv = "q8" if a.ctx > KV_Q8_ABOVE_CTX else "f16"
+        limit = KV_Q8_ABOVE_CTX
+        if compute_cap() >= 8.9:
+            limit = KV_Q8_ABOVE_CTX_RTX40
+        a.kv = "q8" if a.ctx > limit else "f16"
         if a.kv == "q8":
             log(f"--ctx {a.ctx}: KV cache q8_0 (half the VRAM of f16, so the expert cache keeps more; --kv f16 to change)")
     # run the speculative work on the main thread without the queue hand-off (one user: no task waits for it)
